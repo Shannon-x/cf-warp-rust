@@ -221,8 +221,12 @@ impl DohResolver {
 
     /// Create a resolver with the specified transport and server configuration.
     fn new_with_transport(transport: Transport, server_config: DohServerConfig) -> Self {
-        // Install ring as the crypto provider (may already be installed)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install ring as the crypto provider (may already be installed).
+        // Newer rustls releases mark the ring provider as deprecated (no
+        // post-quantum key exchange); it keeps working.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
 
         // Set up rustls with webpki roots
         let root_store =

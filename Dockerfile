@@ -4,7 +4,7 @@
 # 运行层有 glibc 但无 shell，攻击面小
 
 # ── builder ──────────────────────────────────────────────────────────────────
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 WORKDIR /src
 
 # 只在构建时需要的系统依赖；运行时使用 rustls，无需 openssl-dev

@@ -71,13 +71,13 @@ thiserror = "2"
 
 # Utilities
 bytes = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rand = "0.10"
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 log = "0.4"
 
 # v0.2.2：作为 metrics facade 消费者；只有当主程序装上 exporter 时才生效
-metrics = "0.24"
+metrics = "0.25"
 
 # Config parsing
 serde = { version = "1", features = ["derive"], optional = true }

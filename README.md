@@ -413,7 +413,7 @@ v0.3.2 起新增 `WARP_RUST_TRUSTED_HOST_NET=1`：声明「宿主已用 `-p 127.
 
 ## 手动编译
 
-需要 Rust 1.91 或更新版本。
+需要 Rust 1.100 或更新版本。
 
 ```bash
 cp config.toml.example config.toml
