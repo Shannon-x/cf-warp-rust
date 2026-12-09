@@ -1,0 +1,8 @@
+# cargo-audit 的配置，由 .github/workflows/security.yml 使用。
+#
+# 目前没有忽略任何公告。确实需要忽略时，每一条都必须写清楚「为什么对本项目
+# 不成立」以及「什么时候可以删掉」。不要为了让 CI 变绿就往里加条目——先试
+# `cargo update -p <crate>`。
+
+[advisories]
+ignore = []

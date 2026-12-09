@@ -4,7 +4,7 @@
 # 运行层有 glibc 但无 shell，攻击面小
 
 # ── builder ──────────────────────────────────────────────────────────────────
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 WORKDIR /src
 
 # 只在构建时需要的系统依赖；运行时使用 rustls，无需 openssl-dev
@@ -16,12 +16,12 @@ RUN apt-get update && \
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && \
-    cargo build --release --bin warp-rust && \
+    cargo build --release --locked --bin warp-rust && \
     rm -rf src
 
 COPY src ./src
 # touch 一下让 cargo 用真源码重建（前一步只构建了 stub）
-RUN touch src/main.rs && cargo build --release --bin warp-rust
+RUN touch src/main.rs && cargo build --release --locked --bin warp-rust
 
 # ── runtime ──────────────────────────────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian12:nonroot

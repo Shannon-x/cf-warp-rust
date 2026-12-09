@@ -221,8 +221,12 @@ impl DohResolver {
 
     /// Create a resolver with the specified transport and server configuration.
     fn new_with_transport(transport: Transport, server_config: DohServerConfig) -> Self {
-        // Install ring as the crypto provider (may already be installed)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install ring as the crypto provider (may already be installed).
+        // Newer rustls releases mark the ring provider as deprecated (no
+        // post-quantum key exchange); it keeps working.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
 
         // Set up rustls with webpki roots
         let root_store =
@@ -667,22 +671,20 @@ impl tokio::io::AsyncRead for TunnelTcpStream {
         let conn = self.conn.clone();
         let unfilled = buf.initialize_unfilled();
 
-        conn.netstack.poll();
+        conn.poll_stack();
 
-        if conn.netstack.can_recv(conn.handle) {
-            match conn.netstack.recv(conn.handle, unfilled) {
-                Ok(n) if n > 0 => {
-                    buf.advance(n);
-                    return std::task::Poll::Ready(Ok(()));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    return std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())));
-                }
+        match conn.try_recv(unfilled) {
+            Ok(n) if n > 0 => {
+                buf.advance(n);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())));
             }
         }
 
-        if !conn.netstack.may_recv(conn.handle) {
+        if !conn.may_recv() {
             return std::task::Poll::Ready(Ok(()));
         }
 
@@ -704,21 +706,20 @@ impl tokio::io::AsyncWrite for TunnelTcpStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         let conn = self.conn.clone();
 
-        conn.netstack.poll();
+        conn.poll_stack();
 
-        if conn.netstack.can_send(conn.handle) {
-            match conn.netstack.send(conn.handle, buf) {
-                Ok(n) => {
-                    conn.netstack.poll();
-                    return std::task::Poll::Ready(Ok(n));
-                }
-                Err(e) => {
-                    return std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())));
-                }
+        match conn.try_send(buf) {
+            Ok(n) if n > 0 || buf.is_empty() => {
+                conn.poll_stack();
+                return std::task::Poll::Ready(Ok(n));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())));
             }
         }
 
-        if !conn.netstack.may_send(conn.handle) {
+        if !conn.may_send() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "Connection closed",
@@ -738,7 +739,7 @@ impl tokio::io::AsyncWrite for TunnelTcpStream {
         self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        self.conn.netstack.poll();
+        self.conn.poll_stack();
         std::task::Poll::Ready(Ok(()))
     }
 
@@ -747,7 +748,7 @@ impl tokio::io::AsyncWrite for TunnelTcpStream {
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         self.conn.shutdown();
-        self.conn.netstack.poll();
+        self.conn.poll_stack();
         std::task::Poll::Ready(Ok(()))
     }
 }

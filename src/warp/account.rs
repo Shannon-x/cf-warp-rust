@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use warp_wireguard_gen::{get_config, register, RegistrationOptions, WarpCredentials};
+use warp_wireguard_gen::{
+    delete_registration, get_config, register, RegistrationOptions, WarpCredentials,
+};
 use wireguard_netstack::WireGuardConfig;
 
 /// 持久化文件的形状
@@ -66,6 +68,10 @@ impl AccountManager {
     fn apply_transport_tuning(&self, wg_config: &mut WireGuardConfig) {
         wg_config.mtu = Some(self.cfg.mtu);
         wg_config.tcp_buffer_size = Some(self.cfg.tcp_buffer_size);
+        wg_config.netstack_shards = Some(self.cfg.netstack_shards);
+        if !self.cfg.reserved_bytes {
+            wg_config.reserved = None;
+        }
         // 所有拿到 WG 配置的路径（首次注册 / 加载已有凭据 / 定期 refresh）都收口
         // 在这里，因此这是唯一能保证「生效 MTU 一定被暴露出来」的位置。
         //
@@ -76,6 +82,8 @@ impl AccountManager {
         info!(
             mtu = self.cfg.mtu,
             tcp_buffer_size = self.cfg.tcp_buffer_size,
+            reserved_bytes = wg_config.reserved.is_some(),
+            netstack_shards = self.cfg.netstack_shards,
             "effective tunnel transport tuning"
         );
     }
@@ -147,6 +155,37 @@ impl AccountManager {
         }
 
         self.register_candidate().await
+    }
+
+    /// 为「换出口 IP」注册一个全新的候选账户，**不受 `register_cooldown` 约束**。
+    ///
+    /// `register_cooldown` 防的是故障恢复阶梯在隧道不通时反复重注册；换 IP 则
+    /// 必须能连续试几个账户（新账户分到的 IP 可能同样被标记）。这条路径的限速
+    /// 由 supervisor 的 `RotationGovernor` 负责：每轮最多几个候选、两轮之间有
+    /// 冷却、每小时有上限。
+    ///
+    /// 仍然会刷新「最近一次注册尝试」的时间戳，这样刚换完 IP 之后恢复阶梯不会
+    /// 紧接着再注册一次。
+    pub async fn register_fresh(&self) -> Result<AccountCandidate> {
+        let _guard = self.api_lock.lock().await;
+        *self.last_register_attempt.lock() = Some(Instant::now());
+        self.register_candidate().await
+    }
+
+    /// 向 Cloudflare 注销一个不再使用的设备注册。失败只影响云端的整洁，调用方
+    /// 记日志即可。
+    pub async fn delete_account(&self, credentials: &WarpCredentials) -> Result<()> {
+        let _guard = self.api_lock.lock().await;
+        delete_registration(credentials).await?;
+        Ok(())
+    }
+
+    /// 读取一个身份文件里的设备 ID（不访问网络）。
+    pub fn device_id_of(&self, source: &Path) -> Option<String> {
+        persistence::load::<AccountFile>(source)
+            .ok()
+            .flatten()
+            .map(|file| file.credentials.device_id)
     }
 
     /// 单独刷新 WG 配置（被 supervisor 的周期定时器调用）。

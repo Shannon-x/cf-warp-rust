@@ -54,12 +54,40 @@ refresh_interval = "24h"
 register_cooldown = "10m"
 mtu = 1280
 tcp_buffer_size = 262144
+# v0.5.0：在每个 WireGuard 报文头里携带 WARP 的 client_id（其它客户端配置里的
+# `reserved`）。Cloudflare 靠它识别设备，不带时部分地区会握手超时或断流。
+reserved_bytes = true
+# v0.5.0：用户态网络栈分片数。0 = 按 CPU 核数自动选择（上限 8）；每个分片有
+# 独立的锁和轮询任务，高并发时不再串行在一把全局锁上。
+netstack_shards = 0
 
 [health]
 interval = "30s"
 timeout = "8s"
 targets = ["1.1.1.1:443", "8.8.8.8:53", "9.9.9.9:53"]
 min_successes = 2
+# v0.5.0：一轮探针失败后隔这么久复核一次，两轮都失败才判故障（"0s" 关闭复核）
+confirm_delay = "3s"
+# v0.5.0：业务拨号失败率过高时先拨这些站点做对照；过半可达说明出口正常，
+# 只是客户端在拨不通的目标，不重建隧道。留空 = 不做对照
+canary_hosts = ["www.cloudflare.com:443", "www.apple.com:443", "www.microsoft.com:443"]
+
+[reputation]
+# v0.5.0：出口 IP 被 Google 判为「异常流量」（要求人机验证）时自动换 IP。
+# 换法是注册一个新 WARP 账户；新隧道先建好并确认没被标记才切换，旧连接不断。
+enabled = true
+check_interval = "5m"              # 正常情况下的探测间隔（不能小于 30s）
+recheck_delay = "20s"              # 发现被标记后多久复核
+confirm_checks = 2                 # 连续几次被标记才换 IP
+timeout = "10s"                    # 单次探测超时
+# 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词
+urls = ["https://www.google.com/search?q={q}&hl=en"]
+max_candidates_per_rotation = 4    # 每轮最多尝试几个候选账户
+rotation_cooldown = "5m"           # 两轮换 IP 的最小间隔；失败时翻倍，封顶 1h
+max_rotations_per_hour = 4         # 每小时最多几轮
+# 换 IP 成功后注销旧账户（旧隧道排空之后执行）。身份池里的账户永不注销。
+# 使用 WARP+ license 时请保持 true：一个 license 最多绑定 5 台设备。
+delete_replaced_account = true
 
 [recovery]
 reconnect_after        = 1

@@ -370,6 +370,25 @@ pub async fn update_license(credentials: &WarpCredentials, license_key: &str) ->
     api::update_license(credentials, license_key).await
 }
 
+/// Delete a device registration from Cloudflare.
+///
+/// Use this to clean up a registration that is no longer needed, for example
+/// after rotating to a fresh account.
+///
+/// # Example
+///
+/// ```no_run
+/// use warp_wireguard_gen::{delete_registration, WarpCredentials};
+///
+/// # async fn example(credentials: &WarpCredentials) -> warp_wireguard_gen::Result<()> {
+/// delete_registration(credentials).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn delete_registration(credentials: &WarpCredentials) -> Result<()> {
+    api::delete_registration(credentials).await
+}
+
 /// Generate a new X25519 keypair.
 ///
 /// This is exposed for advanced use cases where you want to provide your own key

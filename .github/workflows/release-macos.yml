@@ -14,8 +14,9 @@ on:
         required: true
         default: 'v0.0.0-manual'
 
+# workflow 级别只读；往 Release 追加文件需要的 contents: write 只发给 build job。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-macos-${{ github.ref }}
@@ -31,31 +32,34 @@ jobs:
     name: build (aarch64-apple-darwin)
     needs: verify
     runs-on: macos-latest    # GitHub 默认 macos-latest = Apple Silicon (M 系列)
+    timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-apple-darwin
-
+      # 发布构建不用 cargo 缓存，理由同 release.yml。
       - name: Build
         run: cargo build --release --locked --target aarch64-apple-darwin
 
       - name: Package
         shell: bash
+        # 手动输入的 tag 经环境变量传入，不直接拼进脚本文本（防注入）。
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           fi
           NAME="warp-rust-${TAG}-aarch64-apple-darwin"
           mkdir -p dist "$NAME"

@@ -7,7 +7,8 @@
 - **首次启动自动注册** Cloudflare WARP 账号；凭据持久化到 `data/account.json`（权限 0600）。后续重启复用同一身份，不会重复消耗注册配额。
 - **SOCKS5 CONNECT 与 UDP ASSOCIATE 同时支持。** UDP 报文走 WireGuard 隧道里的用户态 UDP socket，DNS、QUIC 等场景端到端可用，不是只能跑 TCP。
 - **用户态 WireGuard**，基于 [`wireguard-netstack`](https://crates.io/crates/wireguard-netstack)（本仓库在 `vendor/` 下做了 fork，新增 UDP 暴露）。**无需 `wg-quick`、无需 TUN 设备、无需 root**。
-- **带自愈的 supervisor**，四级恢复阶梯：重连 → 刷新配置 → 重新注册（带 10 分钟冷却防止 Cloudflare 限流）→ 轮转到 `data/identities/` 中的下一个身份。默认每 30 秒并发探测 3 个独立公网目标，2 个成功才判定出口健康；WARP 连接会保留全部 DNS A/AAAA 与 API 地址，并按 `(IP, port)` 在 2408/500/1701/4500 间有界故障转移。
+- **Google 人机验证自动换 IP**（v0.5.0）：后台定期经隧道探测 Google，发现当前 WARP 出口 IP 被判为「异常流量」时，自动注册新账户换一个出口 IP——新隧道先建好、确认没被标记才切换，旧连接不会被切断。详见下文「出口 IP 被 Google 标记时自动换 IP」。
+- **带自愈的 supervisor**，四级恢复阶梯：重连 → 刷新配置 → 重新注册（带 10 分钟冷却防止 Cloudflare 限流）→ 轮转到 `data/identities/` 中的下一个身份。前两级是**原地重连**（v0.5.0）：只换 UDP socket 和 WireGuard 会话，已建立的连接不受影响。默认每 30 秒并发探测 3 个独立公网目标，2 个成功才判定出口健康；WARP 连接会保留全部 DNS A/AAAA 与 API 地址，并按 `(IP, port)` 在 2408/500/1701/4500 间有界故障转移。
 - **SIGTERM/SIGINT 优雅停机**，所有子任务响应 CancellationToken，WireGuard 后台任务正常 abort，无残留。
 - **Prometheus 指标** 暴露在 `/metrics` 端点（默认 `127.0.0.1:9090`）：连接数、流量字节、探针成败、UDP 回压/丢包、隧道重建与活跃 generation、重注册次数、身份轮转次数、活跃 UDP ASSOCIATE 数。
 - **配置变更检测（解析校验，不热应用）** — `config.toml` 改动会被监听并立即重新解析，TOML 语法错或字段错会马上在日志里报告；**但新配置不会自动应用到运行中的进程**，改完后需 `sudo systemctl restart warp-rust` 才生效。`systemd restart` 不会动 `data/account.json`，正在跑的 WARP 凭据/身份轮转状态都会保留。
@@ -16,6 +17,49 @@
 - **开放代理保护**（v0.1.1 + v0.3.2 收紧）：启动前校验，**拒绝**「非 loopback bind + 无 auth」组合启动。可通过 `WARP_RUST_ALLOW_OPEN_PROXY=1` 整体跳过校验（高风险）；**容器场景**还可通过 `WARP_RUST_TRUSTED_HOST_NET=1` 仅放行「容器内 0.0.0.0 + 宿主 `-p 127.0.0.1:...` 限定」这一窄场景。仓库 `scripts/run-docker.sh` / `docker-compose.yml` / `scripts/quickstart.sh` 已默认注入；**裸 `docker run -p 1080:1080 ghcr.io/...` 启动失败**（v0.3.2 BREAKING：必须显式 opt-in，杜绝意外把无鉴权 SOCKS5 挂到宿主 INADDR_ANY）。
 - **DNS 可选隧道隔离**（v0.1.1）：`[dns].mode = "tunnel"` 开启后，Domain ATYP 解析也走 WARP，不再向宿主 DNS 泄漏
 - **多架构发布**：每个 release 自动发布 Docker 镜像（linux/amd64 + linux/arm64）与预编译二进制（Linux x86_64-musl / Linux aarch64-musl / Windows x86_64 / macOS Apple Silicon）。
+
+## v0.5.0：断线、反复重连、高并发卡死的根因修复
+
+| 现象 | 根因 | 现在 |
+| --- | --- | --- |
+| 隔一阵所有连接一起断 | 每次「重连」和 24h 周期刷新都新建隧道，15 秒后强制切断旧隧道上的全部连接；新旧隧道共用一把密钥还会互相 RST | 原地重连：只换 UDP socket + WireGuard 会话，连接保留；周期刷新不再动隧道 |
+| 刚连上就探针失败、接着反复重连 | 建隧道时两个端点并行握手，落选的一路也发了握手确认，对端把回程流量发给已丢弃的 socket，新隧道约 15 秒只出不进 | 握手确认延后到隧道被启用时才发，落选的候选从不确认 |
+| 偶尔一次丢包就拒绝新连接 30 秒 | 探针单轮失败立即判故障，且要等下一个 30 秒周期才恢复 | 失败先复核；恢复动作结束后立刻复查 |
+| 隧道被周期性重建 | 客户端拨不通的目标（扫描器、失效订阅）拉高业务失败率，被当成出口故障 | 先拨金丝雀站点对照，出口正常就不重建 |
+| 偶发握手超时、莫名断流 | WARP 的 `reserved`（client_id）字节解析了却从没写进报文 | 每个报文都携带 |
+| 连接数一多整体变卡 | 用户态网络栈只有一个实例 + 一把全局锁，每个包线性扫描全部 socket | 按 CPU 核数拆成多个分片，各有独立的锁和轮询任务 |
+| 上传偶尔被截断 | 关闭连接时未发完的数据随 socket 一起被丢弃 | 关闭后由轮询任务把数据和 FIN 送达再回收 |
+| 上传偶尔卡住几十秒 | TCP 栈（smoltcp 0.13.1）每次快速重传都把重传超时翻倍，丢包集中时几毫秒内翻到 60 秒上限 | 换成带丢包恢复补丁的 smoltcp 0.14.0：立即重传下一个洞，超时下限 200 毫秒，有进展就撤销翻倍 |
+| 隧道静默死亡 | UDP 收包循环遇到任何一次接收错误就永久退出 | 瞬态错误只计数并继续 |
+
+完整说明见 [CHANGELOG](CHANGELOG.md)。
+
+### 出口 IP 被 Google 标记时自动换 IP
+
+Google 会把部分 WARP 出口 IP 判为「异常流量」，访问时弹出人机验证。v0.5.0 起默认开启自动处理：
+
+1. 每 5 分钟经隧道向 Google 发一次搜索请求（IPv4、IPv6 出口各一次）。被 `302` 到 `/sorry/…` 或返回 `429` 即为被标记；连不上、超时等情况不算。
+2. 连续 2 次被标记后，注册一个新的 WARP 账户（新账户通常会分到不同的出口 IP）。`data/identities/` 里有预注册账户时优先用它们。
+3. 新账户的隧道先在旁路建好，并经它再探测一次 Google。干净才切换；不干净就注销这个候选账户再换下一个，每轮最多 4 个。
+4. 切换后新连接走新隧道，旧隧道保留 5 分钟让在途连接结束，随后注销旧账户。
+
+日志里会看到类似：
+
+```text
+WARN Google 判定当前出口 IP 为异常流量，申请更换出口 IP
+INFO 候选出口 IP 没有通过 Google 检测，丢弃 attempt=1 exit=104.28.x.x (colo=LAX, warp=on)
+INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到新隧道 old_exit=104.28.a.b ... new_exit=104.28.c.d ...
+```
+
+需要知道的几点：
+
+- **换 IP 有节流**：两轮之间至少 5 分钟，一轮没找到干净 IP 时冷却翻倍（封顶 1 小时），每小时最多 4 轮。一个地区的出口段整体被标记时，换账户也可能换不出干净 IP，此时程序会保持当前隧道并按冷却重试，而不是无休止地注册。
+- **WARP+ 用户**请在 `[warp] license_key` 配置 license，否则换出来的新账户是免费账户。
+- 换 IP 成功后旧账户默认会被注销（`[reputation] delete_replaced_account`）；身份池里的账户和 Teams 账户不会被注销。
+- 检测到的是「这个出口 IP 现在被 Google 标记」，换 IP 后新 IP 之后仍可能被标记，届时会再次自动更换。
+- 不需要这个功能：`[reputation] enabled = false`。
+
+对应指标：`warp_rust_reputation_flagged`（当前是否被标记）、`warp_rust_reputation_check_total{result}`、`warp_rust_reputation_rotation_total{result}`。
 
 ## v0.4.1：针对大量连接超时与日志洪水的修复
 
@@ -370,7 +414,7 @@ v0.3.2 起新增 `WARP_RUST_TRUSTED_HOST_NET=1`：声明「宿主已用 `-p 127.
 
 ## 手动编译
 
-需要 Rust 1.91 或更新版本。
+需要 Rust 1.100 或更新版本。
 
 ```bash
 cp config.toml.example config.toml
@@ -391,12 +435,18 @@ cargo build --release
 | `[warp]` | `register_cooldown` | 两次重注册之间的最小间隔。默认 10m |
 | `[warp]` | `mtu` | WireGuard 隧道 MTU。默认 1280（IPv6 最小 MTU，最保守，wgcf 同）；确认路径 MTU 足够时可上调，范围 576..=1420 |
 | `[warp]` | `tcp_buffer_size` | smoltcp TCP 单向窗口。默认 262144；每连接约占 2 倍内存 |
+| `[warp]` | `reserved_bytes` | v0.5.0：在 WireGuard 报文头携带 WARP `client_id`（即其它客户端配置里的 `reserved`）。默认 `true` |
+| `[warp]` | `netstack_shards` | v0.5.0：用户态网络栈分片数。默认 `0` = 按 CPU 核数自动选择（上限 8） |
 | `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 1024 / 128 |
 | `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向 relay buffer。默认 65536 |
 | `[limits]` | `relay_close_grace` | v0.3.2：双向 relay 中一侧退出后给对端的优雅窗口；超时 abort 兜底。默认 `500ms` |
 | `[limits]` | `connect_timeout` / `happy_eyeballs_delay` | 全候选总超时与错峰拨号间隔 |
 | `[limits]` | `max_dial_candidates` / `max_parallel_dials` | 每个目标的候选数和同时在飞拨号硬上限 |
 | `[health]` | `interval` / `timeout` / `targets` / `min_successes` | 多目标 quorum 公网出口探针 |
+| `[health]` | `confirm_delay` / `canary_hosts` | v0.5.0：探针失败后的复核间隔（默认 `3s`）；业务失败率过高时用来对照的知名站点 |
+| `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、连续 2 次被标记才换 IP |
+| `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
+| `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL、请求 UA、换 IP 后是否注销旧账户 |
 | `[dns]` | `mode` / `max_cache_entries` | 宿主/隧道 DNS 选择与有界缓存 |
 | `[recovery]` | `reconnect_after` 等四档 | 触发每一级恢复动作的连续失败次数阈值 |
 | `[metrics]` | `enabled` / `bind` | Prometheus `/metrics` 端点 |
@@ -421,7 +471,9 @@ for i in 0 1 2 3; do
 done
 ```
 
-轮转采用 round-robin；身份池为空时只是停留在当前身份继续重试。
+轮转采用 round-robin；身份池为空时回退到重新注册 / 重连，不会停摆。
+
+身份池同时也是「换出口 IP」的首选候选来源：出口 IP 被 Google 标记时，会先逐个试身份池里的账户（同样要通过 Google 检测才会被采用），用完了才现场注册新账户。身份池里的账户永远不会被程序注销。
 
 ## 部署
 

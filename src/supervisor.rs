@@ -1,18 +1,39 @@
-//! 中央状态机。负责跑恢复阶梯、根据探针失败重建隧道、按周期刷新 WG 配置。
+//! 中央状态机。负责跑恢复阶梯、根据探针失败修复隧道、按周期刷新 WG 配置，
+//! 以及在出口 IP 被 Google 标记时更换出口 IP。
+//!
+//! # 恢复动作对现有连接的影响（v0.5.0）
+//!
+//! | 动作 | 做什么 | 现有连接 |
+//! |---|---|---|
+//! | Reconnect | 原地换 UDP socket + WireGuard 会话 | 保留 |
+//! | RebuildConfig | 向 API 拉新配置，再原地重连 | 保留 |
+//! | Reregister / RotateIdentity | 新账户 = 新密钥 + 新隧道地址，必须新建隧道 | 15 秒后切断 |
+//! | 周期刷新 | 只更新候选 endpoint 列表 | 不受影响 |
+//! | 换出口 IP | 新账户的隧道先验后切 | 旧隧道保留 5 分钟 |
+//!
+//! 此前 Reconnect / RebuildConfig / 周期刷新都会新建一个隧道代际：恢复时 15 秒后
+//! 强制切断所有在途连接，并且因为新旧隧道用的是同一把密钥，Cloudflare 把回程
+//! 流量只发给其中一个，两套 netstack 还会互相 RST 对方的连接。
 
 use crate::config::Config;
+use crate::dns::Resolver;
 use crate::egress::EgressStats;
-use crate::error::Result;
-use crate::health;
-use crate::metrics::{M_REREGISTER, M_ROTATE, M_TUNNEL_REBUILD};
-use crate::tunnel::{ReplaceReason, Tunnel};
+use crate::error::{Error, Result};
+use crate::health::{self, ProbeContext};
+use crate::metrics::{
+    M_REPUTATION_ROTATION, M_REREGISTER, M_ROTATE, M_TUNNEL_REBUILD, M_TUNNEL_RECONNECT_IN_PLACE,
+};
+use crate::reputation::{self, Verdict};
+use crate::tunnel::{same_identity, InPlaceOutcome, ReplaceReason, Tunnel};
+use crate::warp::account::AccountFile;
 use crate::warp::identity_pool::IdentityPool;
 use crate::warp::AccountManager;
 use metrics::counter;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use warp_wireguard_gen::WarpCredentials;
@@ -28,6 +49,11 @@ pub enum SupervisorEvent {
         observed_at: Instant,
     },
     RefreshTimerFired,
+    /// 信誉监测确认当前出口 IP 被 Google 标记。
+    ExitIpFlagged {
+        reason: String,
+        observed_at: Instant,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,25 +65,102 @@ pub enum RecoveryAction {
     RotateIdentity,
 }
 
+/// 恢复阶梯：连续失败 `n` 次时该做什么。顺序很重要——要匹配命中的最高阈值。
+fn action_for(r: &crate::config::RecoveryConfig, n: u8) -> RecoveryAction {
+    if n >= r.rotate_identity_after {
+        RecoveryAction::RotateIdentity
+    } else if n >= r.reregister_after {
+        RecoveryAction::Reregister
+    } else if n >= r.rebuild_config_after {
+        RecoveryAction::RebuildConfig
+    } else if n >= r.reconnect_after {
+        RecoveryAction::Reconnect
+    } else {
+        RecoveryAction::None
+    }
+}
+
+/// 换 IP 的统计窗口与退避上限。
+const ROTATION_WINDOW: Duration = Duration::from_secs(60 * 60);
+const MAX_ROTATION_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// 同一轮换 IP 里相邻两次注册 API 调用之间的间隔。
+const REGISTER_SPACING: Duration = Duration::from_secs(3);
+
+/// 换出口 IP 的节流器。
+///
+/// 换 IP 要注册新账户，而新账户分到的 IP 可能同样被标记——整个出口段都被
+/// Google 标记时，不加限制就会无休止地注册账户。这里保证：
+/// - 两轮之间至少隔 `cooldown`；
+/// - 一轮没找到干净 IP 时冷却按 2 倍递增，封顶 1 小时；
+/// - 任意 1 小时内的轮数不超过上限。
+#[derive(Debug, Default)]
+pub struct RotationGovernor {
+    rounds: VecDeque<Instant>,
+    not_before: Option<Instant>,
+    failed_rounds: u32,
+}
+
+impl RotationGovernor {
+    /// 现在能否开始新一轮；不能时返回还要等多久。
+    pub fn admit(&mut self, now: Instant, max_per_hour: u32) -> std::result::Result<(), Duration> {
+        while self
+            .rounds
+            .front()
+            .is_some_and(|start| now.saturating_duration_since(*start) >= ROTATION_WINDOW)
+        {
+            self.rounds.pop_front();
+        }
+        if let Some(not_before) = self.not_before {
+            if now < not_before {
+                return Err(not_before - now);
+            }
+        }
+        if self.rounds.len() >= max_per_hour as usize {
+            let oldest = *self.rounds.front().expect("non-empty when at the cap");
+            return Err(ROTATION_WINDOW.saturating_sub(now.saturating_duration_since(oldest)));
+        }
+        Ok(())
+    }
+
+    /// 记录一轮的结果，并据此设定下一轮最早的开始时间。
+    pub fn record(&mut self, now: Instant, switched: bool, cooldown: Duration) {
+        self.rounds.push_back(now);
+        let wait = if switched {
+            self.failed_rounds = 0;
+            cooldown
+        } else {
+            self.failed_rounds = self.failed_rounds.saturating_add(1);
+            let factor = 2u32.saturating_pow(self.failed_rounds.saturating_sub(1).min(8));
+            cooldown.saturating_mul(factor).min(MAX_ROTATION_BACKOFF)
+        };
+        self.not_before = Some(now + wait);
+    }
+}
+
 pub struct Supervisor {
     cfg: Config,
     account: Arc<AccountManager>,
     tunnel: Arc<Tunnel>,
+    resolver: Arc<Resolver>,
     identity_pool: Mutex<IdentityPool>,
-    /// 当前生效的凭据（rotate / re-register 时会被更新）
+    /// 当前生效的凭据（rotate / re-register / 换 IP 时会被更新）
     creds: Mutex<WarpCredentials>,
     /// 当前已验证的隧道配置。第一级 Reconnect 直接复用，不访问 API。
     wg_config: Mutex<WireGuardConfig>,
     events_tx: mpsc::Sender<SupervisorEvent>,
     events_rx: Mutex<mpsc::Receiver<SupervisorEvent>>,
     consecutive_failures: Mutex<u8>,
-    /// 恢复完成前观测到、但排队到恢复完成后才处理的探针必须丢弃；否则旧失败
-    /// 会立即推动恢复阶梯，造成无谓的重注册/身份轮换风暴。
+    /// 最近一次恢复动作结束（无论成败）的时刻。在此之前观测到、排队到之后才
+    /// 处理的探针结果描述的是「动作之前」的隧道，必须丢弃；否则一串过期的失败
+    /// 会连续推动恢复阶梯，造成无谓的重注册/身份轮换风暴。
     last_recovery_completed: Mutex<Option<Instant>>,
     healthy: Arc<AtomicBool>,
     /// 业务拨号成败统计。SOCKS5 侧写入，健康探针每轮取走并评估——这是
     /// supervisor 唯一能看见「业务路径」的窗口。
     egress: Arc<EgressStats>,
+    /// 恢复动作结束后叫醒健康探针立刻复查，而不是等下一个探测周期。
+    reprobe: Arc<Notify>,
+    rotation: Mutex<RotationGovernor>,
 }
 
 impl Supervisor {
@@ -65,6 +168,7 @@ impl Supervisor {
         cfg: Config,
         account: Arc<AccountManager>,
         tunnel: Arc<Tunnel>,
+        resolver: Arc<Resolver>,
         identity_pool: IdentityPool,
         creds: WarpCredentials,
         wg_config: WireGuardConfig,
@@ -74,6 +178,7 @@ impl Supervisor {
             cfg,
             account,
             tunnel,
+            resolver,
             identity_pool: Mutex::new(identity_pool),
             creds: Mutex::new(creds),
             wg_config: Mutex::new(wg_config),
@@ -83,6 +188,8 @@ impl Supervisor {
             last_recovery_completed: Mutex::new(None),
             healthy: Arc::new(AtomicBool::new(false)),
             egress: Arc::new(EgressStats::new()),
+            reprobe: Arc::new(Notify::new()),
+            rotation: Mutex::new(RotationGovernor::default()),
         })
     }
 
@@ -101,12 +208,30 @@ impl Supervisor {
 
         // 健康探针
         {
-            let tunnel = self.tunnel.clone();
-            let cfg = self.cfg.health.clone();
+            let ctx = ProbeContext {
+                tunnel: self.tunnel.clone(),
+                cfg: self.cfg.health.clone(),
+                egress: self.egress.clone(),
+                resolver: self.resolver.clone(),
+                reprobe: self.reprobe.clone(),
+            };
             let tx = self.events_tx.clone();
-            let egress = self.egress.clone();
             let child = cancel.child_token();
-            background.spawn(health::probe_loop(tunnel, cfg, egress, tx, child));
+            background.spawn(health::probe_loop(ctx, tx, child));
+        }
+
+        // 出口 IP 信誉监测
+        if self.cfg.reputation.enabled {
+            background.spawn(reputation::monitor_loop(
+                self.tunnel.clone(),
+                self.resolver.clone(),
+                self.cfg.reputation.clone(),
+                self.healthy.clone(),
+                self.events_tx.clone(),
+                cancel.child_token(),
+            ));
+        } else {
+            info!("exit IP reputation monitor disabled");
         }
 
         // 配置刷新定时器
@@ -145,9 +270,9 @@ impl Supervisor {
                 },
                 joined = background.join_next(), if !background.is_empty() => {
                     return Err(match joined {
-                        Some(Ok(())) => crate::error::Error::other("supervisor background task exited unexpectedly"),
-                        Some(Err(e)) => crate::error::Error::other(format!("supervisor background task failed: {e}")),
-                        None => crate::error::Error::other("supervisor background tasks disappeared"),
+                        Some(Ok(())) => Error::other("supervisor background task exited unexpectedly"),
+                        Some(Err(e)) => Error::other(format!("supervisor background task failed: {e}")),
+                        None => Error::other("supervisor background tasks disappeared"),
                     });
                 }
                 Some(evt) = rx.recv() => {
@@ -184,21 +309,35 @@ impl Supervisor {
                     return Ok(());
                 }
                 self.healthy.store(false, Ordering::Release);
-                let action = {
+                let (action, failures) = {
                     let mut fails = self.consecutive_failures.lock().await;
                     *fails = fails.saturating_add(1);
                     let n = *fails;
-                    let act = self.action_for(n);
+                    let act = action_for(&self.cfg.recovery, n);
                     warn!(failures = n, reason, ?act, "probe failed");
-                    act
+                    (act, n)
                 };
-                self.escalate(action).await?;
+                self.escalate(action, failures).await?;
             }
             SupervisorEvent::RefreshTimerFired => {
                 debug!("scheduled config refresh");
-                if let Err(e) = self.action_rebuild_config(ReplaceReason::Refresh).await {
+                if let Err(e) = self.action_refresh().await {
                     warn!(error = %e, "scheduled refresh failed");
                 }
+            }
+            SupervisorEvent::ExitIpFlagged {
+                reason,
+                observed_at,
+            } => {
+                if self.probe_is_stale(observed_at).await {
+                    debug!(reason, "discarding stale reputation verdict");
+                    return Ok(());
+                }
+                if !self.healthy.load(Ordering::Acquire) {
+                    debug!(reason, "tunnel unhealthy; postponing exit IP rotation");
+                    return Ok(());
+                }
+                self.handle_flagged_exit(reason).await;
             }
         }
         Ok(())
@@ -211,40 +350,36 @@ impl Supervisor {
             .is_some_and(|completed| observed_at <= completed)
     }
 
-    fn action_for(&self, n: u8) -> RecoveryAction {
-        let r = &self.cfg.recovery;
-        // 顺序很重要：要匹配命中的最高阈值
-        if n >= r.rotate_identity_after {
-            RecoveryAction::RotateIdentity
-        } else if n >= r.reregister_after {
-            RecoveryAction::Reregister
-        } else if n >= r.rebuild_config_after {
-            RecoveryAction::RebuildConfig
-        } else if n >= r.reconnect_after {
-            RecoveryAction::Reconnect
-        } else {
-            RecoveryAction::None
-        }
+    /// 一次恢复动作（或换 IP）结束：此前的观测全部作废，并让探针立刻复查。
+    async fn finish_recovery(&self) {
+        *self.last_recovery_completed.lock().await = Some(Instant::now());
+        self.reprobe.notify_one();
     }
 
-    async fn escalate(&self, action: RecoveryAction) -> Result<()> {
+    async fn escalate(&self, action: RecoveryAction, failures: u8) -> Result<()> {
+        if action == RecoveryAction::None {
+            return Ok(());
+        }
         // 任何一级恢复动作前都先按指数退避等一下
         self.backoff().await;
         let result = match action {
-            RecoveryAction::None => return Ok(()),
-            RecoveryAction::Reconnect => self.action_reconnect().await,
-            RecoveryAction::RebuildConfig => {
-                self.action_rebuild_config(ReplaceReason::Recovery).await
+            RecoveryAction::None => Ok(()),
+            // 第一次重连先试当前 endpoint；再失败就优先换别的 IP / 端口。
+            RecoveryAction::Reconnect => {
+                self.action_reconnect(failures > self.cfg.recovery.reconnect_after)
+                    .await
             }
+            RecoveryAction::RebuildConfig => self.action_rebuild_config().await,
             RecoveryAction::Reregister => self.action_reregister().await,
             RecoveryAction::RotateIdentity => self.action_rotate().await,
         };
-        if let Err(e) = &result {
-            warn!(error = %e, ?action, "recovery step failed");
-        } else {
-            info!(?action, "recovery step completed");
-            *self.last_recovery_completed.lock().await = Some(Instant::now());
+        match &result {
+            Ok(()) => info!(?action, "recovery step completed"),
+            Err(e) => warn!(error = %e, ?action, "recovery step failed"),
         }
+        // 成功与否都要作废旧观测并立刻复查：失败时下一轮探针给出的是「现在」的
+        // 结论，而不是让排队中的过期失败把阶梯连推好几级。
+        self.finish_recovery().await;
         result
     }
 
@@ -259,21 +394,70 @@ impl Supervisor {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
-    async fn action_reconnect(&self) -> Result<()> {
+    /// 把 `cfg` 原地套到现有隧道上；身份变了才整条重建。返回最终生效的配置。
+    async fn apply_config(
+        &self,
+        mut cfg: WireGuardConfig,
+        prefer_other_endpoints: bool,
+        reason: ReplaceReason,
+    ) -> Result<WireGuardConfig> {
+        match self
+            .tunnel
+            .reconnect_in_place(&cfg, prefer_other_endpoints)
+            .await?
+        {
+            InPlaceOutcome::Switched(endpoint) => {
+                counter!(M_TUNNEL_RECONNECT_IN_PLACE).increment(1);
+                cfg.peer_endpoint = endpoint;
+                Ok(cfg)
+            }
+            InPlaceOutcome::IdentityChanged => {
+                info!("tunnel identity changed; rebuilding the whole tunnel");
+                let active = self.tunnel.rebuild(cfg, reason).await?;
+                counter!(M_TUNNEL_REBUILD).increment(1);
+                Ok(active)
+            }
+        }
+    }
+
+    async fn action_reconnect(&self, prefer_other_endpoints: bool) -> Result<()> {
         let wg = self.wg_config.lock().await.clone();
-        let active_wg = self.tunnel.rebuild(wg, ReplaceReason::Recovery).await?;
-        *self.wg_config.lock().await = active_wg;
-        counter!(M_TUNNEL_REBUILD).increment(1);
+        let active = self
+            .apply_config(wg, prefer_other_endpoints, ReplaceReason::Recovery)
+            .await?;
+        *self.wg_config.lock().await = active;
         Ok(())
     }
 
-    /// `reason` 必须由调用方给出：这个函数既是恢复阶梯的第二级，又被 24h 周期
-    /// 刷新复用，两者对「旧隧道还有没有救」的判断完全相反。
-    async fn action_rebuild_config(&self, reason: ReplaceReason) -> Result<()> {
+    /// 恢复阶梯第二级：向 API 拉一份新配置（endpoint 候选可能已经变了），再原地
+    /// 重连。走到这一级说明直接重连没用，所以优先尝试别的 endpoint。
+    async fn action_rebuild_config(&self) -> Result<()> {
         let creds = self.creds.lock().await.clone();
-        let wg = self.account.refresh_config(&creds).await?;
-        let active_wg = self.tunnel.rebuild(wg, reason).await?;
-        *self.wg_config.lock().await = active_wg;
+        let mut fresh = self.account.refresh_config(&creds).await?;
+        fresh.peer_endpoint = self.wg_config.lock().await.peer_endpoint;
+        let active = self
+            .apply_config(fresh, true, ReplaceReason::Recovery)
+            .await?;
+        *self.wg_config.lock().await = active;
+        Ok(())
+    }
+
+    /// 周期刷新：向 API 拉新配置。身份没变（绝大多数情况）时**完全不动隧道**，
+    /// 只把新的 endpoint 候选记下来，留给以后的重连使用。
+    async fn action_refresh(&self) -> Result<()> {
+        let creds = self.creds.lock().await.clone();
+        let mut fresh = self.account.refresh_config(&creds).await?;
+        let current = self.wg_config.lock().await.clone();
+        if same_identity(&current, &fresh) {
+            // 保留当前正在用的 endpoint（可能是握手时选中的备用端口）。
+            fresh.peer_endpoint = current.peer_endpoint;
+            *self.wg_config.lock().await = fresh;
+            debug!("WARP config refreshed; identity unchanged, tunnel left untouched");
+            return Ok(());
+        }
+        info!("WARP config refresh changed the tunnel identity; rebuilding");
+        let active = self.tunnel.rebuild(fresh, ReplaceReason::Refresh).await?;
+        *self.wg_config.lock().await = active;
         counter!(M_TUNNEL_REBUILD).increment(1);
         Ok(())
     }
@@ -289,9 +473,8 @@ impl Supervisor {
                     .commit_candidate(&candidate.account_file)
                     .await?;
                 *self.creds.lock().await = candidate.account_file.credentials.clone();
-                *self.wg_config.lock().await = connected.config;
-                self.tunnel
-                    .replace(connected.managed, ReplaceReason::Recovery);
+                *self.wg_config.lock().await = connected.config.clone();
+                self.tunnel.replace(connected, ReplaceReason::Recovery);
                 counter!(M_REREGISTER).increment(1);
                 counter!(M_TUNNEL_REBUILD).increment(1);
                 Ok(())
@@ -301,7 +484,7 @@ impl Supervisor {
                     error = %e,
                     "reregister 失败（多半 register_cooldown 未到），fallback 到 rebuild_config"
                 );
-                self.action_rebuild_config(ReplaceReason::Recovery).await
+                self.action_rebuild_config().await
             }
         }
     }
@@ -320,27 +503,204 @@ impl Supervisor {
                     .commit_candidate(&candidate.account_file)
                     .await?;
                 *self.creds.lock().await = candidate.account_file.credentials.clone();
-                *self.wg_config.lock().await = connected.config;
-                self.tunnel
-                    .replace(connected.managed, ReplaceReason::Recovery);
+                *self.wg_config.lock().await = connected.config.clone();
+                self.tunnel.replace(connected, ReplaceReason::Recovery);
                 counter!(M_ROTATE).increment(1);
                 counter!(M_TUNNEL_REBUILD).increment(1);
             }
             None => {
-                // FIX（critical）：空身份池**绝不能**是 no-op。`action_for` 在
-                // `n >= rotate_identity_after`（默认 10）之后永远返回 RotateIdentity，
-                // 而 `consecutive_failures` 只有 ProbeOk 才清零。旧实现在空池
-                // （默认部署 `data/identities/` 不存在，就是空池）时只 warn 并返回
-                // Ok(())，于是从第 10 次连续探针失败起整个恢复系统永久停摆——隧道即使
-                // 一直在 flap、底层网络后来恢复了，也再不会触发带 endpoint 端口回退的
-                // 重建，只能人工重启。这正是「拨号全挂、数小时不自愈」的根因之一。
-                // 回退到 reregister（其内部在 cooldown 未到时又回退到 rebuild_config），
-                // 保证顶格恢复动作永远真正尝试重建隧道。
+                // 空身份池**绝不能**是 no-op：`action_for` 在
+                // `n >= rotate_identity_after` 之后永远返回 RotateIdentity，而
+                // `consecutive_failures` 只有 ProbeOk 才清零。回退到 reregister
+                // （其内部在 cooldown 未到时又回退到 rebuild_config），保证顶格
+                // 恢复动作永远真正尝试修复隧道。
                 warn!("identity pool empty; cannot rotate — falling back to reregister/rebuild so recovery never stalls");
                 return self.action_reregister().await;
             }
         }
         Ok(())
+    }
+
+    // ─── 出口 IP 被标记 → 换 IP ────────────────────────────────────────────
+
+    async fn handle_flagged_exit(&self, reason: String) {
+        let r = &self.cfg.reputation;
+        if let Err(wait) = self
+            .rotation
+            .lock()
+            .await
+            .admit(Instant::now(), r.max_rotations_per_hour)
+        {
+            counter!(M_REPUTATION_ROTATION, "result" => "throttled").increment(1);
+            warn!(
+                reason,
+                retry_in_secs = wait.as_secs(),
+                "出口 IP 仍被 Google 标记，但换 IP 处于冷却中"
+            );
+            return;
+        }
+
+        info!(reason, "出口 IP 被 Google 标记，开始更换出口 IP");
+        let outcome = self.rotate_exit_ip().await;
+        let switched = matches!(outcome, Ok(true));
+        self.rotation
+            .lock()
+            .await
+            .record(Instant::now(), switched, r.rotation_cooldown);
+        match outcome {
+            Ok(true) => {
+                counter!(M_REPUTATION_ROTATION, "result" => "switched").increment(1);
+            }
+            Ok(false) => {
+                counter!(M_REPUTATION_ROTATION, "result" => "exhausted").increment(1);
+                warn!(
+                    candidates = r.max_candidates_per_rotation,
+                    "本轮没有找到未被 Google 标记的出口 IP；当前隧道保持不变，冷却后再试"
+                );
+            }
+            Err(e) => {
+                counter!(M_REPUTATION_ROTATION, "result" => "error").increment(1);
+                warn!(error = %e, "更换出口 IP 失败；当前隧道保持不变，冷却后再试");
+            }
+        }
+    }
+
+    /// 找一个出口 IP 没被标记的账户并切过去。`Ok(true)` = 已切换，
+    /// `Ok(false)` = 试完了候选都不行。整个过程中当前隧道照常服务。
+    async fn rotate_exit_ip(&self) -> Result<bool> {
+        let r = &self.cfg.reputation;
+        let old_creds = self.creds.lock().await.clone();
+        let old_exit = match self.tunnel.probe_dialer() {
+            Ok(dialer) => reputation::exit_info(&dialer, &self.resolver, r.timeout).await,
+            Err(_) => reputation::ExitInfo::default(),
+        };
+
+        // 候选来源：先用身份池里预先注册好的账户，再现场注册新账户。
+        let mut pool_files = self.identity_pool.lock().await.paths().to_vec().into_iter();
+        let mut registered_before = false;
+
+        for attempt in 1..=r.max_candidates_per_rotation {
+            // disposable：这个账户是本轮现场注册的，没被采用就应当注销。
+            let (candidate, disposable) = if let Some(file) = pool_files.next() {
+                match self.account.prepare_identity(&file).await {
+                    Ok(candidate)
+                        if candidate.account_file.credentials.device_id == old_creds.device_id =>
+                    {
+                        debug!(file = %file.display(), "skipping pool identity already in use");
+                        continue;
+                    }
+                    Ok(candidate) => (candidate, false),
+                    Err(e) => {
+                        warn!(file = %file.display(), error = %e, "identity pool entry unusable");
+                        continue;
+                    }
+                }
+            } else if old_creds.is_teams {
+                warn!("当前是 Teams 账户，无法自动注册新身份；身份池也没有可用的候选");
+                return Ok(false);
+            } else {
+                if registered_before {
+                    tokio::time::sleep(REGISTER_SPACING).await;
+                }
+                registered_before = true;
+                // 注册被 API 拒绝（多半是限流）就结束本轮，交给冷却退避。
+                (self.account.register_fresh().await?, true)
+            };
+
+            let connected = match Tunnel::connect_candidate(candidate.wg_config.clone()).await {
+                Ok(connected) => connected,
+                Err(e) => {
+                    warn!(attempt, error = %e, "候选账户的隧道建不起来，丢弃");
+                    self.discard_candidate(&candidate.account_file, disposable)
+                        .await;
+                    continue;
+                }
+            };
+            let dialer = connected.probe_dialer();
+            let verdict = reputation::check(&dialer, &self.resolver, r).await;
+            let new_exit = reputation::exit_info(&dialer, &self.resolver, r.timeout).await;
+
+            if verdict != Verdict::Clean {
+                info!(
+                    attempt,
+                    exit = %new_exit,
+                    ?verdict,
+                    "候选出口 IP 没有通过 Google 检测，丢弃"
+                );
+                connected.managed.shutdown().await;
+                self.discard_candidate(&candidate.account_file, disposable)
+                    .await;
+                continue;
+            }
+
+            if let Err(e) = self.account.commit_candidate(&candidate.account_file).await {
+                connected.managed.shutdown().await;
+                self.discard_candidate(&candidate.account_file, disposable)
+                    .await;
+                return Err(e);
+            }
+            *self.creds.lock().await = candidate.account_file.credentials.clone();
+            *self.wg_config.lock().await = connected.config.clone();
+            // 旧隧道本身是通的（只是 IP 被标记），而且和新隧道用的是不同的密钥，
+            // 两者互不干扰：按正常刷新的窗口 drain，在途连接不会被切断。
+            self.tunnel.replace(connected, ReplaceReason::Refresh);
+            info!(
+                attempt,
+                old_exit = %old_exit,
+                new_exit = %new_exit,
+                "出口 IP 已更换：新出口通过 Google 检测，新连接已切换到新隧道"
+            );
+            self.schedule_old_account_cleanup(old_creds).await;
+            self.finish_recovery().await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 丢弃一个没被采用的候选账户；现场注册的顺手向 Cloudflare 注销掉。
+    async fn discard_candidate(&self, file: &AccountFile, disposable: bool) {
+        if !disposable {
+            return;
+        }
+        if let Err(e) = self.account.delete_account(&file.credentials).await {
+            debug!(
+                device_id = %file.credentials.device_id,
+                error = %e,
+                "failed to delete unused WARP registration"
+            );
+        }
+    }
+
+    /// 换 IP 成功后，等旧隧道 drain 完再注销旧账户。
+    async fn schedule_old_account_cleanup(&self, old: WarpCredentials) {
+        if !self.cfg.reputation.delete_replaced_account || old.is_teams {
+            return;
+        }
+        // 身份池里的账户是用户自己维护的，之后还可能轮换回来，永远不注销。
+        let in_pool = {
+            let pool = self.identity_pool.lock().await;
+            pool.paths().iter().any(|path| {
+                self.account.device_id_of(path).as_deref() == Some(old.device_id.as_str())
+            })
+        };
+        if in_pool {
+            debug!(device_id = %old.device_id, "replaced account belongs to the identity pool; keeping it");
+            return;
+        }
+        // 注销之后旧隧道会立刻失效，所以必须等它上面的连接 drain 完。
+        let delay = self.tunnel.drain_grace(ReplaceReason::Refresh) + Duration::from_secs(10);
+        let account = self.account.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            match account.delete_account(&old).await {
+                Ok(()) => info!(device_id = %old.device_id, "replaced WARP account deleted"),
+                Err(e) => warn!(
+                    device_id = %old.device_id,
+                    error = %e,
+                    "failed to delete replaced WARP account (harmless; it is simply left unused)"
+                ),
+            }
+        });
     }
 }
 
@@ -349,57 +709,97 @@ mod tests {
     use super::*;
     use crate::config::RecoveryConfig;
 
-    fn cfg() -> Config {
-        Config {
-            recovery: RecoveryConfig {
-                reconnect_after: 1,
-                rebuild_config_after: 3,
-                reregister_after: 5,
-                rotate_identity_after: 10,
-                backoff_min: Duration::from_millis(0),
-                backoff_max: Duration::from_millis(0),
-            },
-            ..Config::default()
-        }
-    }
-
-    /// 纯函数 —— 无需构造 fake AccountManager / Tunnel
-    fn action_for(c: &Config, n: u8) -> RecoveryAction {
-        let r = &c.recovery;
-        if n >= r.rotate_identity_after {
-            RecoveryAction::RotateIdentity
-        } else if n >= r.reregister_after {
-            RecoveryAction::Reregister
-        } else if n >= r.rebuild_config_after {
-            RecoveryAction::RebuildConfig
-        } else if n >= r.reconnect_after {
-            RecoveryAction::Reconnect
-        } else {
-            RecoveryAction::None
+    fn recovery() -> RecoveryConfig {
+        RecoveryConfig {
+            reconnect_after: 1,
+            rebuild_config_after: 3,
+            reregister_after: 5,
+            rotate_identity_after: 10,
+            backoff_min: Duration::from_millis(0),
+            backoff_max: Duration::from_millis(0),
         }
     }
 
     #[test]
     fn recovery_ladder_thresholds() {
-        let c = cfg();
-        assert_eq!(action_for(&c, 0), RecoveryAction::None);
-        assert_eq!(action_for(&c, 1), RecoveryAction::Reconnect);
-        assert_eq!(action_for(&c, 2), RecoveryAction::Reconnect);
-        assert_eq!(action_for(&c, 3), RecoveryAction::RebuildConfig);
-        assert_eq!(action_for(&c, 4), RecoveryAction::RebuildConfig);
-        assert_eq!(action_for(&c, 5), RecoveryAction::Reregister);
-        assert_eq!(action_for(&c, 9), RecoveryAction::Reregister);
-        assert_eq!(action_for(&c, 10), RecoveryAction::RotateIdentity);
-        assert_eq!(action_for(&c, 200), RecoveryAction::RotateIdentity);
+        let r = recovery();
+        assert_eq!(action_for(&r, 0), RecoveryAction::None);
+        assert_eq!(action_for(&r, 1), RecoveryAction::Reconnect);
+        assert_eq!(action_for(&r, 2), RecoveryAction::Reconnect);
+        assert_eq!(action_for(&r, 3), RecoveryAction::RebuildConfig);
+        assert_eq!(action_for(&r, 4), RecoveryAction::RebuildConfig);
+        assert_eq!(action_for(&r, 5), RecoveryAction::Reregister);
+        assert_eq!(action_for(&r, 9), RecoveryAction::Reregister);
+        assert_eq!(action_for(&r, 10), RecoveryAction::RotateIdentity);
+        assert_eq!(action_for(&r, 200), RecoveryAction::RotateIdentity);
     }
 
     #[test]
     fn recovery_ladder_picks_highest_threshold() {
         // 用户错配（reregister_after == rotate_identity_after）时
         // 应该取「更激进」的那一档
-        let mut c = cfg();
-        c.recovery.reregister_after = 10;
-        c.recovery.rotate_identity_after = 10;
-        assert_eq!(action_for(&c, 10), RecoveryAction::RotateIdentity);
+        let mut r = recovery();
+        r.reregister_after = 10;
+        r.rotate_identity_after = 10;
+        assert_eq!(action_for(&r, 10), RecoveryAction::RotateIdentity);
+    }
+
+    const COOLDOWN: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn rotation_is_spaced_by_the_cooldown() {
+        let mut governor = RotationGovernor::default();
+        let t0 = Instant::now();
+        assert_eq!(governor.admit(t0, 4), Ok(()));
+        governor.record(t0, true, COOLDOWN);
+
+        // 刚换完：冷却中，返回剩余等待时间。
+        assert_eq!(
+            governor.admit(t0 + Duration::from_secs(60), 4),
+            Err(Duration::from_secs(240))
+        );
+        assert_eq!(governor.admit(t0 + COOLDOWN, 4), Ok(()));
+    }
+
+    /// 一轮没找到干净 IP 时冷却翻倍，成功一次后恢复；最长不超过 1 小时。
+    #[test]
+    fn failed_rounds_back_off_exponentially() {
+        let mut governor = RotationGovernor::default();
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            governor.record(now, false, COOLDOWN);
+            // 用一个很大的每小时上限，只观察退避本身。
+            let wait = governor.admit(now, 1_000).unwrap_err();
+            waits.push(wait.as_secs());
+            now += wait;
+        }
+        assert_eq!(waits, vec![300, 600, 1200, 2400, 3600, 3600]);
+
+        governor.record(now, true, COOLDOWN);
+        assert_eq!(governor.admit(now, 1_000), Err(COOLDOWN));
+        governor.record(now + COOLDOWN, false, COOLDOWN);
+        assert_eq!(
+            governor.admit(now + COOLDOWN, 1_000),
+            Err(COOLDOWN),
+            "成功之后退避应当从头算起"
+        );
+    }
+
+    #[test]
+    fn rotations_are_capped_per_hour() {
+        let short = Duration::from_secs(30);
+        let mut governor = RotationGovernor::default();
+        let t0 = Instant::now();
+        for i in 0..3u64 {
+            let now = t0 + Duration::from_secs(i * 60);
+            assert_eq!(governor.admit(now, 3), Ok(()));
+            governor.record(now, true, short);
+        }
+        // 第 4 轮：冷却早就过了，但 1 小时内已经 3 轮。
+        let now = t0 + Duration::from_secs(10 * 60);
+        assert_eq!(governor.admit(now, 3), Err(Duration::from_secs(50 * 60)));
+        // 最早的一轮滑出窗口后重新放行。
+        assert_eq!(governor.admit(t0 + ROTATION_WINDOW, 3), Ok(()));
     }
 }

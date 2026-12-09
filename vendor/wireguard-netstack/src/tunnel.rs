@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::netstack::NetStack;
-use crate::wireguard::{WireGuardConfig, WireGuardTunnel};
+use crate::wireguard::{StandbyTransport, WireGuardConfig, WireGuardTunnel};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -75,10 +75,24 @@ impl ManagedTunnel {
         config: WireGuardConfig,
         handshake_timeout: Duration,
     ) -> Result<Self> {
-        log::info!("Creating WireGuard tunnel...");
-        let wg_tunnel = WireGuardTunnel::new(config)
+        // 先握手、后起后台任务：握手在 transport 内自包含完成（带重发），失败时
+        // 不会留下任何后台任务，也不再需要「sleep 100ms 等任务起来」这种时序假设。
+        log::info!("Performing WireGuard handshake...");
+        let standby = StandbyTransport::prepare(&config, config.peer_endpoint, handshake_timeout)
             .await
-            .map_err(|e| Error::TunnelCreation(e.to_string()))?;
+            .map_err(|e| match e {
+                Error::HandshakeTimeout(_) => e,
+                other => Error::TunnelCreation(other.to_string()),
+            })?;
+        Self::from_standby(&config, standby).await
+    }
+
+    /// 在一条已经握手完成的候选传输上建立隧道：起后台任务，然后才向对端确认。
+    ///
+    /// 配合 [`StandbyTransport::prepare`] 使用：调用方可以对多个端点并行握手，
+    /// 只把胜出的那个交到这里；其余候选从未确认，对端不会启用它们的会话。
+    pub async fn from_standby(config: &WireGuardConfig, standby: StandbyTransport) -> Result<Self> {
+        let wg_tunnel = WireGuardTunnel::from_standby(config, standby);
 
         // Take the incoming receiver before starting tasks
         let incoming_rx = wg_tunnel
@@ -90,7 +104,6 @@ impl ManagedTunnel {
         let netstack = NetStack::new(wg_tunnel.clone());
 
         // Spawn background tasks
-        log::info!("Starting background tasks...");
         let mut tasks = JoinSet::new();
 
         // WireGuard receive loop
@@ -133,19 +146,8 @@ impl ManagedTunnel {
             }
         });
 
-        // Give tasks time to start
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Initiate handshake
-        log::info!("Initiating WireGuard handshake...");
-        wg_tunnel
-            .initiate_handshake()
-            .await
-            .map_err(|e| Error::TunnelCreation(e.to_string()))?;
-
-        // Wait for handshake
-        log::info!("Waiting for WireGuard handshake to complete...");
-        wg_tunnel.wait_for_handshake(handshake_timeout).await?;
+        // 收包循环已经在跑，现在才让对端切到这条传输的会话。
+        wg_tunnel.confirm_transport().await;
 
         log::info!("WireGuard tunnel established!");
 

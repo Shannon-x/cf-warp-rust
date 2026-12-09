@@ -76,6 +76,19 @@ pub const M_OPEN_PROXY_ALLOWED: &str = "warp_rust_open_proxy_allowed_total";
 // 常量，只登记一笔免得有人以为漏了。含义：netstack ephemeral 端口池耗尽——
 // 端口池固定 32768 个，是**单实例的架构天花板**，该指标非零说明并发 TCP 连接
 // 已顶到上限，调大 max_concurrent_connections 无济于事，需要横向拆成多实例。
+// v0.5.0：健康判定的反证、原地重连、出口 IP 信誉
+/// 探针首轮失败、复核通过（瞬时抖动，未上报故障）的次数。
+pub const M_PROBE_CONFIRM_RECOVERED: &str = "warp_rust_probe_confirm_recovered_total";
+/// 探针两轮都失败，但同期业务连接仍在成功建立、因而没有判故障的次数。
+/// 持续增长说明 `health.targets` 选得不合适。
+pub const M_PROBE_OVERRIDDEN_BY_TRAFFIC: &str = "warp_rust_probe_overridden_by_traffic_total";
+/// 业务失败率过高，但金丝雀站点可达、因而没有判出口故障的次数。
+pub const M_EGRESS_CANARY_OVERRIDE: &str = "warp_rust_egress_canary_override_total";
+/// 原地重连（保留 netstack 与现有连接，只换 UDP socket + WireGuard 会话）的次数。
+pub const M_TUNNEL_RECONNECT_IN_PLACE: &str = "warp_rust_tunnel_reconnect_in_place_total";
+/// 因出口 IP 被 Google 标记而发起的换 IP 轮次，带 `result` 标签：
+/// `switched` / `exhausted` / `throttled` / `error`。
+pub const M_REPUTATION_ROTATION: &str = "warp_rust_reputation_rotation_total";
 pub const M_DIAL_ATTEMPT: &str = "warp_rust_dial_attempt_total";
 pub const M_DIAL_FAILURE: &str = "warp_rust_dial_failure_total";
 pub const M_DIAL_TIMEOUT: &str = "warp_rust_dial_timeout_total";

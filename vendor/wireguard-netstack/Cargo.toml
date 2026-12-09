@@ -24,7 +24,7 @@ doh = ["dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 # WireGuard implementation
-gotatun = "0.2"
+gotatun = "0.11"
 
 # 用户态 TCP/IP 栈。`socket-udp` 是本 fork 新增的；`proto-ipv6` v0.2.0 新增。
 #
@@ -41,10 +41,14 @@ gotatun = "0.2"
 # - 不配 `reassembly-buffer-size-*`：`std` 蕴含 `alloc`，此时
 #   `PacketAssembler::buffer` 是动态 `Vec<u8>`，该 feature 完全不参与编译，
 #   配上只会让人误以为入站有 8KiB 上限保护。
-# - 不配 `proto-ipv6-fragmentation`：smoltcp 0.13.1 里它只作用于 6LoWPAN
+# - 不配 `proto-ipv6-fragmentation`：smoltcp 0.14.0 里它只作用于 6LoWPAN
 #   (`sixlowpan.rs`)，在本项目的 `medium-ip` 路径下不提供任何 IPv6 分片或重组
 #   能力。出站 IPv6 超 MTU 由 `max_payload_for` 显式拒绝。
-smoltcp = { version = "0.13.1", default-features = false, features = [
+#
+# 依赖的是 `vendor/smoltcp`：smoltcp 0.14.0 加上丢包恢复补丁（RFC 6582 的
+# partial ACK 重传、可配置的 RTO 下限）。上游 0.14.0 同一窗口丢两个包以上就只能
+# 等 1 秒的重传超时，0.13.1 则会把超时翻倍到 60 秒，详见 `vendor/smoltcp/README.md`。
+smoltcp = { path = "../smoltcp", version = "0.14.0", default-features = false, features = [
     "medium-ip",
     "proto-ipv4",
     "proto-ipv4-fragmentation",
@@ -71,13 +75,13 @@ thiserror = "2"
 
 # Utilities
 bytes = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rand = "0.10"
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 log = "0.4"
 
 # v0.2.2：作为 metrics facade 消费者；只有当主程序装上 exporter 时才生效
-metrics = "0.24"
+metrics = "0.25"
 
 # Config parsing
 serde = { version = "1", features = ["derive"], optional = true }

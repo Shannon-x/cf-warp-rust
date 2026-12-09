@@ -12,6 +12,7 @@ mod error;
 mod health;
 mod metrics;
 mod proxy;
+mod reputation;
 mod signals;
 mod supervisor;
 mod telemetry;
@@ -89,8 +90,8 @@ async fn run(cli: Cli) -> Result<()> {
         "connecting WireGuard tunnel"
     );
     let connected = Tunnel::connect_candidate(snapshot.wg_config.clone()).await?;
-    let active_wg_config = connected.config;
-    let tunnel = Tunnel::from_managed(connected.managed);
+    let active_wg_config = connected.config.clone();
+    let tunnel = Tunnel::from_connected(connected);
 
     // 3. 加载身份池（为空也允许）
     let identity_pool = IdentityPool::load(&cfg.warp.data_dir)?;
@@ -98,10 +99,13 @@ async fn run(cli: Cli) -> Result<()> {
     // 4. 先构造 supervisor。健康标志初始为 false；首次公网探针成功前，
     // SOCKS5 只完成协议握手并快速返回 GeneralFailure，不再为注定失败的请求
     // 批量分配 smoltcp socket buffer。隧道失联期间这能切断客户端重试风暴。
+    // DNS 解析层由 SOCKS5、健康探针的金丝雀对照、出口 IP 信誉探测共用。
+    let resolver = Arc::new(crate::dns::Resolver::new(&cfg.dns, tunnel.clone()));
     let supervisor = Supervisor::new(
         cfg.clone(),
         account.clone(),
         tunnel.clone(),
+        resolver.clone(),
         identity_pool,
         snapshot.credentials,
         active_wg_config,
@@ -119,7 +123,6 @@ async fn run(cli: Cli) -> Result<()> {
     // 5. 启动 SOCKS5 监听（带 DoS 防护 + DNS 解析层）
     let server_cfg = cfg.server.clone();
     let limits = cfg.limits.clone();
-    let resolver = Arc::new(crate::dns::Resolver::new(&cfg.dns, tunnel.clone()));
     let socks_cancel = cancel.clone();
     let socks_tunnel = tunnel.clone();
     let socks_health = health_flag.clone();

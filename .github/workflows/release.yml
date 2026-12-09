@@ -14,9 +14,10 @@ on:
         required: true
         default: 'v0.0.0-manual'
 
+# workflow 级别只读。创建 Release 需要的 contents: write 只发给 publish 这一个
+# job——编译阶段会执行全部依赖的 build script，不该同时握着仓库写权限。
 permissions:
-  contents: write
-  packages: read
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,9 +29,37 @@ jobs:
     with:
       ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.sha }}
 
+  # tag 与 Cargo.toml 的版本号对不上时，发出去的二进制 `--version` 会报旧版本号，
+  # 安装脚本和用户都没法分辨自己跑的是哪一版。允许 `v0.5.0-rc1` 这类预发布后缀。
+  # 手动触发（workflow_dispatch）不检查。
+  version:
+    name: tag matches Cargo.toml version
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Compare tag and crate version
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          case "${GITHUB_REF_NAME}" in
+            "v${version}" | "v${version}-"*)
+              echo "tag ${GITHUB_REF_NAME} matches Cargo.toml version ${version}"
+              ;;
+            *)
+              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+              exit 1
+              ;;
+          esac
+
   build:
     name: build (${{ matrix.target }})
-    needs: verify
+    needs: [verify, version]
     strategy:
       fail-fast: false
       matrix:
@@ -48,10 +77,12 @@ jobs:
             kind: windows
             archive: zip
     runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,26 +95,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
+      # 发布构建故意不用 cargo 缓存：缓存是可写的共享状态，被污染的缓存会直接
+      # 进到对外分发的二进制里。发布不频繁，多花几分钟从零编译是值得的。
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (Linux)
         if: matrix.kind == 'linux'
         shell: bash
+        # 手动触发时的 tag 是任意输入，经环境变量传入而不是直接拼进脚本文本，
+        # 否则输入里的引号 / `$(...)` 会被当作脚本执行。
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           fi
-          NAME="warp-rust-${TAG}-${{ matrix.target }}"
+          NAME="warp-rust-${TAG}-${TARGET}"
           mkdir -p dist "$NAME"
-          cp "target/${{ matrix.target }}/release/warp-rust" "$NAME/"
+          cp "target/${TARGET}/release/warp-rust" "$NAME/"
           cp README.md LICENSE SECURITY.md config.toml.example config.toml.docker.example "$NAME/"
           mkdir -p "$NAME/scripts"
           cp scripts/*.sh "$NAME/scripts/"
@@ -96,14 +129,18 @@ jobs:
       - name: Package (Windows)
         if: matrix.kind == 'windows'
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $tag = "${{ inputs.tag }}"
+            $tag = $env:INPUT_TAG
           }
-          $name = "warp-rust-$tag-${{ matrix.target }}"
+          $target = $env:TARGET
+          $name = "warp-rust-$tag-$target"
           New-Item -ItemType Directory -Force -Path "dist", $name | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/warp-rust.exe" "$name/"
+          Copy-Item "target/$target/release/warp-rust.exe" "$name/"
           Copy-Item README.md, LICENSE, SECURITY.md, config.toml.example, config.toml.docker.example "$name/"
           # scripts/ 在 Windows 下不可执行（git-bash 用户可以跑，PowerShell 用户读 README）
           New-Item -ItemType Directory -Force -Path "$name/scripts" | Out-Null
@@ -130,8 +167,13 @@ jobs:
     name: publish release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4

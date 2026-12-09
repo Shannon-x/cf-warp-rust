@@ -29,15 +29,19 @@ const CF_CLIENT_VERSION: &str = "a-6.81-2410012252.0";
 fn create_client(auth_token: Option<&str>, teams_jwt: Option<&str>) -> Result<Client> {
     // Configure rustls to use TLS 1.2 only (Cloudflare API requirement)
     // Use ring crypto provider explicitly
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS12])
-    .map_err(|e| Error::Tls(e.to_string()))?
-    .with_root_certificates(Arc::new(rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    }))
-    .with_no_client_auth();
+    //
+    // Newer rustls releases mark the ring provider as deprecated (it has no
+    // post-quantum key exchange). It keeps working; switching providers needs a
+    // test against the real Cloudflare API, which only accepts TLS 1.2 here.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .map_err(|e| Error::Tls(e.to_string()))?
+        .with_root_certificates(Arc::new(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        }))
+        .with_no_client_auth();
 
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -292,9 +296,36 @@ async fn get_config_with_client_id(
         keepalive_seconds: Some(25),
         mtu: None, // Use default MTU
         tcp_buffer_size: None,
+        // WARP 的 client_id 就是要写进每个 WireGuard 报文头 reserved 字段的三个
+        // 字节（wgcf / sing-box / xray 的 `reserved`）。API 这次没返回时退回到
+        // 注册时保存的值。
+        reserved: client_id.or(credentials.client_id),
+        netstack_shards: None,
     };
 
     Ok((config, client_id))
+}
+
+/// Delete a device registration from Cloudflare.
+///
+/// 换 IP 时会注册新账户；被淘汰的旧账户（以及探测后没被采用的候选账户）应当
+/// 主动注销，避免在 Cloudflare 一侧无限堆积设备。失败不影响本地状态，调用方
+/// 应当只记日志。
+pub async fn delete_registration(credentials: &WarpCredentials) -> Result<()> {
+    let client = create_client(Some(&credentials.access_token), None)?;
+
+    client
+        .delete(format!(
+            "{}/{}/reg/{}",
+            API_URL, API_VERSION, credentials.device_id
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    log::info!("WARP registration {} deleted", credentials.device_id);
+
+    Ok(())
 }
 
 /// Update the license key on an existing registration.

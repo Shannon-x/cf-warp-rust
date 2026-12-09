@@ -1,0 +1,58 @@
+name: security
+
+# 依赖漏洞审计：用 RustSec 公告库核对 Cargo.lock 里每一个依赖的版本。
+#
+# 和 ci.yml 分开、并且不挂在发布门禁上，是有意的：公告库每天都在变，一条新公告
+# 会让「代码一行没动」的提交突然变红。放进门禁的话，任何无关的 PR 和发布都会被
+# 一个暂时无解的上游公告卡住，最后的结局通常是有人把检查关掉。所以这里：
+#   · 依赖变动时（改了 Cargo.toml / Cargo.lock）在 PR 上立即检查；
+#   · 每周定时跑一次，覆盖「依赖没动、但新公告出来了」的情况；
+#   · 可以手动触发。
+# 变红时的处理：`cargo update -p <crate>` 升到修复版本；确实不受影响且暂时无法
+# 升级的，在 .cargo/audit.toml 里写明理由后忽略。
+
+on:
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/audit.toml'
+      - '.github/workflows/security.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/audit.toml'
+      - '.github/workflows/security.yml'
+  schedule:
+    # 每周一 03:17 UTC。避开整点，整点是 GitHub 定时任务最拥挤的时候。
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # 直接从 crates.io 按固定版本编译安装，不引入额外的第三方 action。
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      # 只审计根目录的 Cargo.lock：它决定了发布出去的二进制里到底有哪些依赖
+      # （vendor/ 下两个 fork 以 path 依赖的形式包含在内）。已知漏洞直接失败；
+      # 「不再维护 / unsound / 已撤回」类公告只打印出来，不让流程失败。
+      - name: cargo audit
+        run: cargo audit

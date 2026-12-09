@@ -20,10 +20,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", features = ["ring"] }
 webpki-roots = "1.0"
 
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+# `getrandom`：StaticSecret::random() 直接向操作系统取随机数生成私钥。
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 rand = "0.10"
-rand_core = { version = "0.6", features = ["getrandom"] }
-base64 = "0.22"
+base64 = "0.23"
 
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

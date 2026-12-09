@@ -1,0 +1,13 @@
+# zizmor（GitHub Actions 安全审计）的规则配置，由 ci.yml 的 workflow-lint 使用。
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # 目前允许用 tag / 分支引用 action（`actions/checkout@v6` 这种）。
+        #
+        # 更严格的做法是把每个 action 钉到 40 位 commit SHA，这样上游 tag 被
+        # 改写也影响不到这里。在本机执行一次 `pinact run`（或手工替换）即可
+        # 完成钉死，之后把下面这行改成 `"*": hash-pin`，CI 就会拒绝任何未钉死
+        # 的引用；.github/dependabot.yml 已经配置了 github-actions 生态，钉死
+        # 之后的升级会由 Dependabot 以 PR 的形式提出。
+        "*": ref-pin
