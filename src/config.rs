@@ -293,7 +293,7 @@ impl Default for HealthConfig {
 }
 
 /// 出口 IP 信誉监测：发现当前 WARP 出口 IP 被 Google 判定为「异常流量」
-/// （要求人机验证）时，自动换一个出口 IP。
+/// （要求人机验证），或者被 Google 当成中国大陆的 IP 时，自动换一个出口 IP。
 ///
 /// 换 IP 的方式与 fscarmen/warp 的「更换 WARP IP」一致：注册一个新的 WARP 账户
 /// （新账户通常会分到不同的出口 IP）。区别在于这里是**先验后切**：新账户的隧道
@@ -346,6 +346,24 @@ pub struct ReputationConfig {
     /// 不注销旧设备的话换几次 IP 之后就无法再注册。
     #[serde(default = "default_true")]
     pub delete_replaced_account: bool,
+    /// 出口 IP 被 Google 当成中国大陆 IP（`www.google.com` 被引到
+    /// `google.com.hk`，俗称「送中」）时是否同样换 IP。
+    #[serde(default = "default_true")]
+    pub detect_cn_region: bool,
+    /// 连续多少轮都换不到「非中国大陆」的出口，就暂停因地区换 IP。
+    ///
+    /// Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置：本机 IP 自己被
+    /// 归到中国大陆时，换多少个账户拿到的都还是同一类地址。没有这个上限就会
+    /// 白白注册账户。
+    #[serde(default = "default_reputation_cn_region_give_up_after")]
+    pub cn_region_give_up_after: u32,
+    /// 暂停多久之后再试一轮（那一轮仍然换不到就接着暂停）。暂停期间检测照常
+    /// 进行，人机验证触发的换 IP 不受影响。
+    #[serde(
+        with = "humantime_serde",
+        default = "default_reputation_cn_region_pause"
+    )]
+    pub cn_region_pause: Duration,
 }
 
 fn default_reputation_check_interval() -> Duration {
@@ -386,6 +404,14 @@ fn default_reputation_max_rotations_per_hour() -> u32 {
     4
 }
 
+fn default_reputation_cn_region_give_up_after() -> u32 {
+    3
+}
+
+fn default_reputation_cn_region_pause() -> Duration {
+    Duration::from_secs(12 * 60 * 60)
+}
+
 impl Default for ReputationConfig {
     fn default() -> Self {
         Self {
@@ -400,6 +426,9 @@ impl Default for ReputationConfig {
             rotation_cooldown: default_reputation_rotation_cooldown(),
             max_rotations_per_hour: default_reputation_max_rotations_per_hour(),
             delete_replaced_account: true,
+            detect_cn_region: true,
+            cn_region_give_up_after: default_reputation_cn_region_give_up_after(),
+            cn_region_pause: default_reputation_cn_region_pause(),
         }
     }
 }
@@ -767,6 +796,17 @@ impl Config {
             }
             if r.rotation_cooldown < Duration::from_secs(30) {
                 return Err("[reputation] rotation_cooldown 不能小于 30s".into());
+            }
+            if r.detect_cn_region {
+                if !(1..=20).contains(&r.cn_region_give_up_after) {
+                    return Err("[reputation] cn_region_give_up_after 必须在 1..=20".into());
+                }
+                if r.cn_region_pause < Duration::from_secs(10 * 60) {
+                    return Err(
+                        "[reputation] cn_region_pause 不能小于 10m；它的作用就是不让程序反复注册账户"
+                            .into(),
+                    );
+                }
             }
             if r.user_agent.trim().is_empty()
                 || r.user_agent.bytes().any(|b| b == b'\r' || b == b'\n')
@@ -1164,6 +1204,12 @@ mod adaptive_concurrency_tests {
         assert!(cfg.validate().is_ok());
         assert!(cfg.reputation.enabled);
         assert_eq!(cfg.reputation.confirm_checks, 2);
+        assert!(cfg.reputation.detect_cn_region);
+        assert_eq!(cfg.reputation.cn_region_give_up_after, 3);
+        assert_eq!(
+            cfg.reputation.cn_region_pause,
+            Duration::from_secs(12 * 60 * 60)
+        );
         assert!(cfg.warp.reserved_bytes);
         assert_eq!(cfg.warp.netstack_shards, 0);
         assert_eq!(cfg.health.confirm_delay, Duration::from_secs(3));
@@ -1190,6 +1236,21 @@ mod adaptive_concurrency_tests {
                 .unwrap_or_else(|e| panic!("{path} failed validation: {e}"));
             assert!(cfg.reputation.enabled, "{path}");
             assert_eq!(cfg.reputation.urls.len(), 1, "{path}");
+            // 示例里写出来的值就是默认值：用户照抄示例不应改变行为。
+            let defaults = ReputationConfig::default();
+            assert_eq!(
+                (
+                    cfg.reputation.detect_cn_region,
+                    cfg.reputation.cn_region_give_up_after,
+                    cfg.reputation.cn_region_pause,
+                ),
+                (
+                    defaults.detect_cn_region,
+                    defaults.cn_region_give_up_after,
+                    defaults.cn_region_pause,
+                ),
+                "{path}"
+            );
         }
     }
 
@@ -1217,6 +1278,24 @@ mod adaptive_concurrency_tests {
         let mut bad = Config::default();
         bad.reputation.user_agent = "x\r\nX-Injected: 1".into();
         assert!(bad.validate().unwrap_err().contains("user_agent"));
+
+        let mut bad = Config::default();
+        bad.reputation.cn_region_give_up_after = 0;
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .contains("cn_region_give_up_after"));
+
+        let mut bad = Config::default();
+        bad.reputation.cn_region_pause = Duration::from_secs(60);
+        assert!(bad.validate().unwrap_err().contains("cn_region_pause"));
+
+        // 关掉地区检测之后，它的两个参数不再校验。
+        let mut off = Config::default();
+        off.reputation.detect_cn_region = false;
+        off.reputation.cn_region_give_up_after = 0;
+        off.reputation.cn_region_pause = Duration::ZERO;
+        assert!(off.validate().is_ok());
 
         // 关掉之后不再校验它的参数。
         let mut off = Config::default();

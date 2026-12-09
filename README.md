@@ -7,7 +7,7 @@
 - **首次启动自动注册** Cloudflare WARP 账号；凭据持久化到 `data/account.json`（权限 0600）。后续重启复用同一身份，不会重复消耗注册配额。
 - **SOCKS5 CONNECT 与 UDP ASSOCIATE 同时支持。** UDP 报文走 WireGuard 隧道里的用户态 UDP socket，DNS、QUIC 等场景端到端可用，不是只能跑 TCP。
 - **用户态 WireGuard**，基于 [`wireguard-netstack`](https://crates.io/crates/wireguard-netstack)（本仓库在 `vendor/` 下做了 fork，新增 UDP 暴露）。**无需 `wg-quick`、无需 TUN 设备、无需 root**。
-- **Google 人机验证自动换 IP**（v0.5.0）：后台定期经隧道探测 Google，发现当前 WARP 出口 IP 被判为「异常流量」时，自动注册新账户换一个出口 IP——新隧道先建好、确认没被标记才切换，旧连接不会被切断。详见下文「出口 IP 被 Google 标记时自动换 IP」。
+- **Google 人机验证自动换 IP**（v0.5.0）：后台定期经隧道探测 Google，发现当前 WARP 出口 IP 被判为「异常流量」时，自动注册新账户换一个出口 IP——新隧道先建好、确认没被标记才切换，旧连接不会被切断。v0.5.1 起，出口 IP 被 Google 当成中国大陆 IP（俗称「送中」）时同样会换。详见下文「出口 IP 被 Google 标记时自动换 IP」。
 - **带自愈的 supervisor**，四级恢复阶梯：重连 → 刷新配置 → 重新注册（带 10 分钟冷却防止 Cloudflare 限流）→ 轮转到 `data/identities/` 中的下一个身份。前两级是**原地重连**（v0.5.0）：只换 UDP socket 和 WireGuard 会话，已建立的连接不受影响。默认每 30 秒并发探测 3 个独立公网目标，2 个成功才判定出口健康；WARP 连接会保留全部 DNS A/AAAA 与 API 地址，并按 `(IP, port)` 在 2408/500/1701/4500 间有界故障转移。
 - **SIGTERM/SIGINT 优雅停机**，所有子任务响应 CancellationToken，WireGuard 后台任务正常 abort，无残留。
 - **Prometheus 指标** 暴露在 `/metrics` 端点（默认 `127.0.0.1:9090`）：连接数、流量字节、探针成败、UDP 回压/丢包、隧道重建与活跃 generation、重注册次数、身份轮转次数、活跃 UDP ASSOCIATE 数。
@@ -60,6 +60,34 @@ INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到
 - 不需要这个功能：`[reputation] enabled = false`。
 
 对应指标：`warp_rust_reputation_flagged`（当前是否被标记）、`warp_rust_reputation_check_total{result}`、`warp_rust_reputation_rotation_total{result}`。
+
+### 出口 IP 被 Google 当成中国大陆 IP 时自动换 IP（v0.5.1）
+
+Google 自己的 IP 定位库有时会把海外的 WARP 出口 IP 归到中国大陆（俗称「送中」）：搜索被引到 `google.com.hk`，Gemini、YouTube Premium 等按地区开放的服务不可用。这种情况不弹人机验证，上面的检测发现不了，v0.5.1 起一并处理：
+
+- **判定**：用的还是上面那一个探测请求，不增加请求量。`www.google.com` 返回 `302`，且跳转目标的主机名是 `google.com.hk` / `google.cn`，或跳转地址里带 `pref=hkredirect`，即判为被当成中国大陆 IP。其他国家和地区的域名跳转不算。
+- **处理**：与人机验证相同。连续 2 次确认后注册新账户，新出口既没被标记、地区也正常才切换。IPv4、IPv6 出口任意一个被当成中国大陆 IP 都会触发。
+- **止损**：换 IP 对这种情况不一定有用。Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都是同一类地址。所以连续 3 轮（`cn_region_give_up_after`）都换不到地区正常的出口后，程序暂停因地区换 IP 12 小时（`cn_region_pause`），期满再试一轮。暂停期间检测照常进行；人机验证触发的换 IP 也照常进行，只是不再要求新出口的地区正常。
+- 不需要这项检测：`[reputation] detect_cn_region = false`。
+
+日志里会看到类似：
+
+```text
+WARN Google 把当前出口 IP 当成中国大陆 IP，申请更换出口 IP reason="www.google.com (IPv6): HTTP 302 跳转到 https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect…"
+INFO 出口 IP 被 Google 当成中国大陆 IP，开始更换出口 IP
+WARN 连续多轮换到的出口仍被 Google 当成中国大陆 IP，暂停因地区换 IP。… rounds=3 pause=43200s
+```
+
+想手动确认当前出口在 Google 眼里是哪里（把端口换成你的 SOCKS5 端口）：
+
+```bash
+curl -s -o /dev/null -D - -A 'Mozilla/5.0' -x socks5h://127.0.0.1:1080 \
+  'https://www.google.com/search?q=weather&hl=en' | grep -iE '^(HTTP|location)'
+```
+
+只有一行 `HTTP/… 200` 是正常；`location` 指向 `google.com.hk` 就是被当成了中国大陆 IP，指向 `/sorry/` 是人机验证。
+
+对应指标：`warp_rust_reputation_cn_region`（当前是否被当成中国大陆 IP）、`warp_rust_reputation_check_total{result="cn_region"}`；`warp_rust_reputation_rotation_total` 新增两个 `result`：`cn_region_gave_up`（进入暂停）、`cn_region_paused`（暂停期内跳过）。
 
 ## v0.4.1：针对大量连接超时与日志洪水的修复
 
@@ -447,6 +475,7 @@ cargo build --release
 | `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、连续 2 次被标记才换 IP |
 | `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
 | `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL、请求 UA、换 IP 后是否注销旧账户 |
+| `[reputation]` | `detect_cn_region` / `cn_region_give_up_after` / `cn_region_pause` | v0.5.1：出口被 Google 当成中国大陆 IP 时也换 IP。默认开启；连续 3 轮换不到地区正常的出口后暂停 `12h` |
 | `[dns]` | `mode` / `max_cache_entries` | 宿主/隧道 DNS 选择与有界缓存 |
 | `[recovery]` | `reconnect_after` 等四档 | 触发每一级恢复动作的连续失败次数阈值 |
 | `[metrics]` | `enabled` / `bind` | Prometheus `/metrics` 端点 |
