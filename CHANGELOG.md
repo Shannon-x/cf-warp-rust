@@ -3,6 +3,174 @@
 本项目的所有重要变更记录于此。版本遵循语义化版本（SemVer）。
 日期格式为 `YYYY-MM-DD`。
 
+## [0.5.0] - 2026-12-09
+
+这一版针对「断线、超时、不断重试、扛不住大量并发连接」做根因修复，并新增
+**Google 人机验证自动换 IP**。实现上参考了 fscarmen/warp 的做法（Reserved 字段、
+注册新账户换 IP、端点/端口回退、有界重试）。升级后无需改配置，新行为默认生效。
+
+### 新增：出口 IP 被 Google 标记时自动换 IP
+
+Google 会把部分 WARP 出口 IP 判为「异常流量」并要求人机验证。代理转发的是 TLS
+密文，看不到这件事，所以新增了一个后台监测：
+
+- 每 5 分钟经隧道向 Google 发一次搜索请求（IPv4 / IPv6 出口各一次）。判定只看
+  状态码与跳转地址：`302 → /sorry/…` 或 `429` 即为被标记；`200`、同意页跳转为
+  正常；连不上、超时、5xx 一律视为「无法判断」，**不会**触发换 IP。
+- 连续 2 次被标记后开始换 IP：注册一个新 WARP 账户（新账户通常分到不同的出口
+  IP，与 fscarmen/warp 的换 IP 方式相同），**先在旁路把新隧道建好并经它再探测
+  一次 Google，确认干净才切换**；不干净就注销这个候选账户，再试下一个（每轮最多
+  4 个）。`data/identities/` 里有预注册账户时优先使用它们。
+- 切换是无损的：新连接走新隧道，旧隧道保留 5 分钟让在途连接自然结束，之后才
+  注销旧账户。
+- 有节流：两轮之间至少隔 5 分钟，一轮没找到干净 IP 时冷却翻倍（封顶 1 小时），
+  每小时最多 4 轮——整段出口都被标记时不会无休止地注册账户。
+- 日志会打印换 IP 前后的出口地址；新增指标 `warp_rust_reputation_check_total`、
+  `warp_rust_reputation_flagged`、`warp_rust_reputation_rotation_total`。
+
+全部参数在 `[reputation]`，`enabled = false` 可整体关闭。
+
+### 修复：一次探针抖动就切断全部连接
+
+此前恢复阶梯的「重连」「刷新配置」以及 24 小时周期刷新，都会**新建一个隧道
+代际**并在 15 秒后强制退休旧代际——所有在途连接被切断。而且新旧隧道用的是同一
+把密钥，Cloudflare 只把回程流量发给最近握手的那个源地址，两套网络栈还会互相
+RST 对方的连接。
+
+- **原地重连**：重连只换外层 UDP socket 和 WireGuard 会话，网络栈和上面的全部
+  TCP/UDP 连接原样保留，业务侧只经历一次 TCP 重传。备用传输先握手成功才切换，
+  全部端点都握手失败时现有传输原封不动。
+- 第一次重连先试当前端点；仍然不通则下一次优先换别的 IP / 端口（此前永远先试
+  同一个端点）。
+- **周期刷新不再动隧道**：身份没变时只更新候选端点列表。
+- 只有重新注册 / 轮转身份（密钥真的变了）才新建隧道。
+
+### 修复：并行握手让刚建好的隧道黑洞约 15 秒
+
+建隧道时会同时向两个候选端点握手、先完成的胜出。问题在于落选的那一路也可能已经
+握手成功并发出了「握手确认」报文——两路用的是同一把密钥，对端会把**最后确认的
+那个会话**当作当前会话，于是回程流量被发往已经丢弃的落选 socket，胜出的隧道在
+WireGuard 自己超时重握手之前（约 15 秒）只出不进。8 秒超时的健康探针正好落在这
+段时间里，结果就是「刚连上 → 探针失败 → 重连 → 又撞上同样的竞态」的循环。
+
+现在握手确认延后到隧道真正被启用时才发：候选之间只竞争握手，落选的候选从不
+确认，对端的当前会话只可能是被选中的那一路。启动建连、重建隧道、原地重连、换
+IP 的候选隧道都走这条路径。
+
+### 修复：健康检查误判引发的反复重连
+
+- 探针单轮失败后先隔 `confirm_delay`（默认 3 秒）复核，两轮都失败才上报。此前
+  一次丢包就会让代理拒绝所有新连接约 30 秒。
+- 探针两轮都失败、但同期真实业务仍在成功建连时，判定为探针目标自身的问题。
+- 「业务拨号失败率过高」不再直接触发重建：先经隧道拨 `canary_hosts` 里的知名
+  站点，过半可达就说明出口正常、是客户端在拨不通的目标（扫描器、失效订阅）。
+  此前这种流量会让好端端的隧道被周期性重建。
+- 恢复动作结束后立刻复查，而不是等下一个 30 秒周期；故障期间探测间隔缩短到
+  10 秒。恢复动作失败时同样作废排队中的过期探针结果，避免一串旧失败把阶梯连推
+  好几级。
+
+### 修复：WARP Reserved 字段从未发出
+
+Cloudflare 用 WireGuard 报文头里的 3 个 reserved 字节（即 `client_id`，wgcf /
+sing-box / xray 配置里的 `reserved`）识别设备。代码一直解析了这个值却从没写进
+报文。部分地区的入口会因此丢弃握手或在握手后悄悄丢数据，表现为偶发握手超时和
+莫名断流。现在每个发出的报文都带上它，收到的报文先清零再交给 WireGuard 状态机。
+`[warp] reserved_bytes = false` 可关闭。
+
+### 修复：高并发下整个代理卡死
+
+用户态 TCP/IP 栈（smoltcp）此前只有一个实例加一把全局锁：每个入站包要线性扫描
+全部 socket，所有连接的读、写、轮询又都串行在这把锁上，连接数一上去每个包的开销
+就线性上涨。调大 `max_concurrent_connections` 对此毫无帮助。
+
+- **网络栈分片**：按 CPU 核数自动拆成最多 8 个分片（`[warp] netstack_shards`），
+  每个分片有独立的锁和轮询任务，共用同一条 WireGuard 会话。TCP 连接落在最空的
+  分片上，本地端口编码所属分片，入站包按目的端口直接分流。
+- **关闭连接不再阻塞也不再丢数据**：此前每关闭一条连接都要在调用方线程上持锁
+  跑一次全表轮询，并且发送缓冲里对端窗口还没放行的数据会随 socket 一起被丢掉
+  （上传尾部被截断）。现在关闭后的 socket 交给轮询任务收尾：数据和 FIN 被确认后
+  立即回收，最多停留 5 秒，超时发 RST；每个分片最多同时收尾 256 个。
+- WireGuard 收发改为批量处理；发往隧道的报文一次取一批再加密发送。
+
+### 修复：UDP 收包循环遇错即永久退出
+
+外层 UDP socket 的任何一次接收错误（例如 ICMP 不可达回灌）都会让收包循环直接
+返回，隧道从此静默死亡，只能等健康探针发现后重建。现在瞬态错误只计数并继续。
+逐包的发送失败日志改为每秒最多一条，避免故障期日志洪水。
+
+### 安全：依赖里的 20 个已知漏洞
+
+对锁文件跑 `cargo audit` 报出 20 个已知漏洞，全部升级到修复版本：
+
+| 依赖 | 版本 | 修复的问题 |
+| --- | --- | --- |
+| `rustls` | 0.23.40 → 0.23.46 | TLS 1.3 握手消息跨加密级别被接受、未认证的 ServerHello 可让后续连接降级密钥交换等 4 项 |
+| `rustls-webpki` | 0.103.13 → 0.103.17 | 证书校验可能接受已被撤销信任的中间证书 |
+| `webpki-roots` / `webpki-root-certs` | 1.0.7 → 1.0.12 | 内置根证书仍信任已被撤销信任的 emSign 中间证书 |
+| `serde_json` | 1.0.150 → 1.0.157 | 解析不可信输入可栈溢出等 3 项 |
+| `url` | 2.5.8 → 2.5.9 | 嵌套 `blob:` URL 导致栈溢出 |
+| `quinn-proto` / `quinn-udp` | 0.11.15 → 0.11.19 / 0.5.14 → 0.5.16 | 8 项拒绝服务（只存在于锁文件，未编译进二进制） |
+
+同时升级了审计标为 unsound 或已被撤回的版本：`tokio` 1.52.3 → 1.54.1、`heapless`
+0.9.3 → 0.9.4（smoltcp 的内部容器）、`rustix` 1.1.4 → 1.1.6、`chacha20` 0.10.0 →
+0.10.2、`pin-project-lite` 0.2.17 → 0.2.19；`aws-lc-rs` 随新版 rustls 的要求升到
+1.19.0。
+
+唯一没有升级的是 `curve25519-dalek` 4.1.3（RUSTSEC-2026-0620，修复版本是大版本
+5.1.0，要等上游）。它只影响用 nightly 编译器构建时才启用的 AVX-512 后端，且公告
+明确 x25519（WireGuard 握手唯一用到的运算）不受影响；理由记录在
+`.cargo/audit.toml`。
+
+### CI：稳定性与安全
+
+- **依赖漏洞审计**（新增 `security.yml`）：改动依赖时在 PR 上跑 `cargo audit`，
+  另外每周定时跑一次，覆盖「依赖没动、新公告出来了」的情况。
+- **Dependabot**（新增）：每周以 PR 形式提出 cargo 依赖与 GitHub Actions 的更新。
+- **发布目标提前编译**：musl（x86_64 / aarch64）、Windows、macOS 这四个发布目标
+  此前只在打 tag 之后才第一次编译。现在每个 PR 都按同样的 target 构建，并在各
+  平台上跑隧道传输层的测试。
+- **时序相关的测试连跑 8 轮**（单线程 / 多线程交替），把偶发的竞态拦在合并之前。
+- **workflow 自身的安全**：
+  - `GITHUB_TOKEN` 默认只读；创建 Release、推镜像的写权限只发给真正执行这一步的
+    job（此前整个 workflow 包括编译阶段都握有写权限）。
+  - 手动发布时输入的 tag 不再直接拼进 shell 脚本（脚本注入），改经环境变量传入。
+  - checkout 不再把凭据留在工作区；发布构建不再使用可写的共享 cargo 缓存。
+  - 新增 `actionlint` 与 `zizmor`（GitHub Actions 安全审计）检查 workflow 本身。
+- 所有 job 都设置了超时：卡死的测试不会再占着 runner 6 小时。
+- 发布前校验 tag 与 `Cargo.toml` 版本号一致；Docker 镜像按 `Cargo.lock` 构建
+  （`--locked`），镜像里的依赖版本与 CI 验证过的完全一致。
+- 握手阶段遇到瞬态 UDP 接收错误（Windows 上的 ICMP 不可达回灌）不再直接判握手
+  失败，与收包循环的处理一致。
+
+### 配置项
+
+| 表段 | 字段 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `[reputation]` | `enabled` | `true` | Google 标记检测与自动换 IP |
+| `[reputation]` | `check_interval` / `recheck_delay` / `confirm_checks` | `5m` / `20s` / `2` | 探测节奏与确认次数 |
+| `[reputation]` | `urls` / `user_agent` / `timeout` | Google 搜索 / Chrome UA / `10s` | 探测请求 |
+| `[reputation]` | `max_candidates_per_rotation` | `4` | 每轮最多尝试的候选账户数 |
+| `[reputation]` | `rotation_cooldown` / `max_rotations_per_hour` | `5m` / `4` | 换 IP 节流 |
+| `[reputation]` | `delete_replaced_account` | `true` | 换 IP 后注销旧账户 |
+| `[warp]` | `reserved_bytes` | `true` | 报文头携带 WARP `client_id` |
+| `[warp]` | `netstack_shards` | `0`（自动） | 用户态网络栈分片数 |
+| `[health]` | `confirm_delay` | `3s` | 探针失败后的复核间隔 |
+| `[health]` | `canary_hosts` | 3 个知名站点 | 业务失败率过高时的对照目标 |
+
+### 升级注意
+
+- 换 IP 会注册新的 WARP 账户并把 `data/account.json` 换成新账户。使用 WARP+
+  的话请在 `[warp] license_key` 里配置 license，否则新账户是免费账户。
+- `delete_replaced_account` 默认开启：换 IP 成功后旧账户会被注销（身份池里的
+  账户和 Teams 账户永远不会被注销）。不希望注销请设为 `false`。
+- 新增指标：`warp_rust_tunnel_reconnect_in_place_total`、
+  `warp_rust_probe_confirm_recovered_total`、
+  `warp_rust_probe_overridden_by_traffic_total`、
+  `warp_rust_egress_canary_override_total`、`warp_rust_netstack_shards`、
+  `warp_rust_netstack_orphans_evicted_total`、`warp_rust_wg_transport_swapped_total`、
+  `warp_rust_wg_udp_send_errors_total`、`warp_rust_wg_udp_recv_errors_total`、
+  `warp_rust_wg_rx_rejected_total`。
+
 ## [0.4.8] - 2026-09-10
 
 ### 修复 v0.4.7 会让小内存机器拒绝启动

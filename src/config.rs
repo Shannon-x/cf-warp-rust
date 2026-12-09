@@ -35,6 +35,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub dns: DnsConfig,
+    #[serde(default)]
+    pub reputation: ReputationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +109,24 @@ pub struct WarpConfig {
     /// smoltcp TCP socket 的单向 buffer 大小。实际每条 TCP 连接约占用 2 倍该值。
     #[serde(default = "default_tcp_buffer_size")]
     pub tcp_buffer_size: usize,
+    /// 是否在每个 WireGuard 报文头里携带 WARP 的 `client_id`（即 wgcf /
+    /// sing-box / xray 配置里的 `reserved`）。
+    ///
+    /// Cloudflare 用这三个字节识别设备；不带它时部分地区的 ingress 会直接丢弃
+    /// 握手或在握手成功后悄悄丢数据，表现为「偶发握手超时、莫名断流」。官方客户端
+    /// 始终携带，因此默认开启；仅在极少数自建/非 WARP 对端上才需要关掉。
+    #[serde(default = "default_true")]
+    pub reserved_bytes: bool,
+    /// 用户态 TCP/IP 栈的分片数。`0`（默认）= 按 CPU 核数自动选择（上限 8）。
+    ///
+    /// 每个分片有独立的锁和 poll 任务，连接按分片分摊；单分片时所有连接串行在
+    /// 一把锁上，每个包还要线性扫描全部 socket，这是高并发卡死的主要原因。
+    #[serde(default)]
+    pub netstack_shards: usize,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_refresh_interval() -> Duration {
@@ -198,6 +218,8 @@ impl Default for WarpConfig {
             register_cooldown: default_register_cooldown(),
             mtu: default_mtu(),
             tcp_buffer_size: default_tcp_buffer_size(),
+            reserved_bytes: true,
+            netstack_shards: 0,
         }
     }
 }
@@ -215,6 +237,35 @@ pub struct HealthConfig {
     /// 一轮至少成功多少个目标才算健康。
     #[serde(default = "default_health_min_successes")]
     pub min_successes: usize,
+    /// 一轮探针失败后，隔这么久再探一次；两次都失败才上报故障。
+    ///
+    /// 单轮失败很可能只是一次丢包或对端抖动，而上报故障的代价是暂停接受新连接
+    /// 并启动恢复流程——必须先确认。设为 `0s` 可关闭确认。
+    #[serde(with = "humantime_serde", default = "default_health_confirm_delay")]
+    pub confirm_delay: Duration,
+    /// 「业务拨号失败率过高」时用来做对照的金丝雀目标（`域名:端口`）。
+    ///
+    /// 业务失败率高有两种截然不同的原因：出口真的坏了，或者只是客户端在拨一批
+    /// 本来就不通的目标（扫描器、失效的订阅地址）。后者不该触发隧道恢复。判定
+    /// 出口降级之前先经隧道拨这些知名站点：过半可达就说明出口没问题。
+    /// 留空则不做对照，直接按失败率判定（v0.4.6 的行为）。
+    #[serde(default = "default_health_canary_hosts")]
+    pub canary_hosts: Vec<String>,
+}
+
+fn default_health_confirm_delay() -> Duration {
+    Duration::from_secs(3)
+}
+
+fn default_health_canary_hosts() -> Vec<String> {
+    [
+        "www.cloudflare.com:443",
+        "www.apple.com:443",
+        "www.microsoft.com:443",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn default_health_targets() -> Vec<SocketAddr> {
@@ -235,6 +286,120 @@ impl Default for HealthConfig {
             timeout: Duration::from_secs(8),
             targets: default_health_targets(),
             min_successes: default_health_min_successes(),
+            confirm_delay: default_health_confirm_delay(),
+            canary_hosts: default_health_canary_hosts(),
+        }
+    }
+}
+
+/// 出口 IP 信誉监测：发现当前 WARP 出口 IP 被 Google 判定为「异常流量」
+/// （要求人机验证）时，自动换一个出口 IP。
+///
+/// 换 IP 的方式与 fscarmen/warp 的「更换 WARP IP」一致：注册一个新的 WARP 账户
+/// （新账户通常会分到不同的出口 IP）。区别在于这里是**先验后切**：新账户的隧道
+/// 先在旁路建好，经它探测 Google 确认干净之后才切换流量；不干净就丢弃再换下一个。
+/// 旧隧道在切换后保留一个 drain 窗口，在途连接不会被切断。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReputationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 正常情况下多久探测一次。
+    #[serde(
+        with = "humantime_serde",
+        default = "default_reputation_check_interval"
+    )]
+    pub check_interval: Duration,
+    /// 发现被拦截后，隔多久复核一次。
+    #[serde(with = "humantime_serde", default = "default_reputation_recheck_delay")]
+    pub recheck_delay: Duration,
+    /// 连续多少次探测都被拦截才触发换 IP。`1` = 一次就换。
+    #[serde(default = "default_reputation_confirm_checks")]
+    pub confirm_checks: u32,
+    /// 单次探测（建连 + TLS + HTTP）的超时。
+    #[serde(with = "humantime_serde", default = "default_reputation_timeout")]
+    pub timeout: Duration,
+    /// 探测用的 URL，必须是 `https://`。`{q}` 会被替换成一个随机的常见搜索词。
+    /// 任意一个 URL 在任意一个地址族（IPv4 / IPv6 出口各探一次）上被拦截，
+    /// 都算这个出口被标记。
+    #[serde(default = "default_reputation_urls")]
+    pub urls: Vec<String>,
+    /// 探测请求使用的 User-Agent。
+    #[serde(default = "default_reputation_user_agent")]
+    pub user_agent: String,
+    /// 一轮换 IP 最多尝试多少个候选账户。
+    #[serde(default = "default_reputation_max_candidates")]
+    pub max_candidates_per_rotation: u32,
+    /// 两轮换 IP 之间的最小间隔。一轮没找到干净 IP 时按 2 倍递增，封顶 1 小时。
+    #[serde(
+        with = "humantime_serde",
+        default = "default_reputation_rotation_cooldown"
+    )]
+    pub rotation_cooldown: Duration,
+    /// 每小时最多发起多少轮换 IP，防止在整段 IP 都被标记时无休止地注册账户。
+    #[serde(default = "default_reputation_max_rotations_per_hour")]
+    pub max_rotations_per_hour: u32,
+    /// 换 IP 成功后是否向 Cloudflare 注销被替换下来的旧账户（在旧隧道 drain
+    /// 结束之后执行）。探测后没被采用的候选账户无论此项如何都会被注销。
+    /// `identities/` 身份池里的账户永远不会被注销。
+    ///
+    /// 使用 WARP+ license 时务必保持开启：一个 license 最多绑定 5 台设备，
+    /// 不注销旧设备的话换几次 IP 之后就无法再注册。
+    #[serde(default = "default_true")]
+    pub delete_replaced_account: bool,
+}
+
+fn default_reputation_check_interval() -> Duration {
+    Duration::from_secs(300)
+}
+
+fn default_reputation_recheck_delay() -> Duration {
+    Duration::from_secs(20)
+}
+
+fn default_reputation_confirm_checks() -> u32 {
+    2
+}
+
+fn default_reputation_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
+fn default_reputation_urls() -> Vec<String> {
+    vec!["https://www.google.com/search?q={q}&hl=en".to_owned()]
+}
+
+fn default_reputation_user_agent() -> String {
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
+     Chrome/142.0.0.0 Safari/537.36"
+        .to_owned()
+}
+
+fn default_reputation_max_candidates() -> u32 {
+    4
+}
+
+fn default_reputation_rotation_cooldown() -> Duration {
+    Duration::from_secs(300)
+}
+
+fn default_reputation_max_rotations_per_hour() -> u32 {
+    4
+}
+
+impl Default for ReputationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval: default_reputation_check_interval(),
+            recheck_delay: default_reputation_recheck_delay(),
+            confirm_checks: default_reputation_confirm_checks(),
+            timeout: default_reputation_timeout(),
+            urls: default_reputation_urls(),
+            user_agent: default_reputation_user_agent(),
+            max_candidates_per_rotation: default_reputation_max_candidates(),
+            rotation_cooldown: default_reputation_rotation_cooldown(),
+            max_rotations_per_hour: default_reputation_max_rotations_per_hour(),
+            delete_replaced_account: true,
         }
     }
 }
@@ -558,6 +723,56 @@ impl Config {
         }
         if self.health.interval.is_zero() || self.health.timeout.is_zero() {
             return Err("[health] interval 和 timeout 必须大于 0".into());
+        }
+        for host in &self.health.canary_hosts {
+            if crate::health::parse_host_port(host).is_none() {
+                return Err(format!(
+                    "[health] canary_hosts 里的 {host:?} 不是合法的 `域名:端口`"
+                ));
+            }
+        }
+        if self.warp.netstack_shards > 16 {
+            return Err(format!(
+                "[warp] netstack_shards = {} 超出 0..=16（0 表示按 CPU 核数自动选择）",
+                self.warp.netstack_shards
+            ));
+        }
+        if self.reputation.enabled {
+            let r = &self.reputation;
+            if r.urls.is_empty() {
+                return Err("[reputation] 启用时 urls 不能为空".into());
+            }
+            for url in &r.urls {
+                if let Err(e) = crate::reputation::ProbeUrl::parse(url) {
+                    return Err(format!("[reputation] urls 里的 {url:?} 无效：{e}"));
+                }
+            }
+            if r.check_interval < Duration::from_secs(30) {
+                return Err(
+                    "[reputation] check_interval 不能小于 30s；探测过于频繁本身就会被当成异常流量"
+                        .into(),
+                );
+            }
+            if r.timeout.is_zero() || r.recheck_delay.is_zero() {
+                return Err("[reputation] timeout 和 recheck_delay 必须大于 0".into());
+            }
+            if !(1..=10).contains(&r.confirm_checks) {
+                return Err("[reputation] confirm_checks 必须在 1..=10".into());
+            }
+            if !(1..=10).contains(&r.max_candidates_per_rotation) {
+                return Err("[reputation] max_candidates_per_rotation 必须在 1..=10".into());
+            }
+            if !(1..=30).contains(&r.max_rotations_per_hour) {
+                return Err("[reputation] max_rotations_per_hour 必须在 1..=30".into());
+            }
+            if r.rotation_cooldown < Duration::from_secs(30) {
+                return Err("[reputation] rotation_cooldown 不能小于 30s".into());
+            }
+            if r.user_agent.trim().is_empty()
+                || r.user_agent.bytes().any(|b| b == b'\r' || b == b'\n')
+            {
+                return Err("[reputation] user_agent 不能为空，也不能包含换行".into());
+            }
         }
         if self.recovery.reconnect_after == 0
             || self.recovery.reconnect_after > self.recovery.rebuild_config_after
@@ -925,5 +1140,103 @@ mod adaptive_concurrency_tests {
             320 * 1024,
             "每连接 320KiB 是文档与脚本里到处引用的数字，改动必须同步"
         );
+    }
+
+    /// v0.5.0 新增的配置段全部有默认值：存量配置文件里没有 `[reputation]`、
+    /// 没有新的 `[warp]` / `[health]` 字段时，升级后必须照常启动并拿到默认行为。
+    #[test]
+    fn config_without_new_sections_gets_defaults() {
+        let legacy = r#"
+            [server]
+            bind = "127.0.0.1:1080"
+            [warp]
+            data_dir = "./data"
+            device_model = "warp-rust"
+            mtu = 1280
+            [health]
+            interval = "30s"
+            timeout = "8s"
+        "#;
+        let cfg: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::string(legacy))
+            .extract()
+            .expect("legacy config must still parse");
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.reputation.enabled);
+        assert_eq!(cfg.reputation.confirm_checks, 2);
+        assert!(cfg.warp.reserved_bytes);
+        assert_eq!(cfg.warp.netstack_shards, 0);
+        assert_eq!(cfg.health.confirm_delay, Duration::from_secs(3));
+        assert_eq!(cfg.health.canary_hosts.len(), 3);
+    }
+
+    /// 仓库里的两份示例配置必须能被解析并通过校验（Docker 版绑定 0.0.0.0 且
+    /// 无鉴权，按容器内受信宿主网络的方式校验）。
+    #[test]
+    fn example_configs_parse_and_validate() {
+        for (path, container) in [
+            ("config.toml.example", false),
+            ("config.toml.docker.example", true),
+        ] {
+            let cfg: Config = Figment::from(Serialized::defaults(Config::default()))
+                .merge(Toml::file(path))
+                .extract()
+                .unwrap_or_else(|e| panic!("{path} failed to parse: {e}"));
+            // 示例里写死的并发数在小内存 CI 机器上可能触发内存护栏，这里只关心
+            // 新增字段的解析与校验。
+            let mut cfg = cfg;
+            cfg.limits = LimitsConfig::default();
+            cfg.validate_with(container, container)
+                .unwrap_or_else(|e| panic!("{path} failed validation: {e}"));
+            assert!(cfg.reputation.enabled, "{path}");
+            assert_eq!(cfg.reputation.urls.len(), 1, "{path}");
+        }
+    }
+
+    #[test]
+    fn reputation_settings_are_validated() {
+        let ok = Config::default();
+        assert!(ok.validate().is_ok());
+
+        let mut bad = Config::default();
+        bad.reputation.urls = vec!["http://www.google.com/".into()];
+        assert!(bad.validate().unwrap_err().contains("[reputation]"));
+
+        let mut bad = Config::default();
+        bad.reputation.urls.clear();
+        assert!(bad.validate().unwrap_err().contains("urls"));
+
+        let mut bad = Config::default();
+        bad.reputation.check_interval = Duration::from_secs(5);
+        assert!(bad.validate().unwrap_err().contains("check_interval"));
+
+        let mut bad = Config::default();
+        bad.reputation.confirm_checks = 0;
+        assert!(bad.validate().unwrap_err().contains("confirm_checks"));
+
+        let mut bad = Config::default();
+        bad.reputation.user_agent = "x\r\nX-Injected: 1".into();
+        assert!(bad.validate().unwrap_err().contains("user_agent"));
+
+        // 关掉之后不再校验它的参数。
+        let mut off = Config::default();
+        off.reputation.enabled = false;
+        off.reputation.urls.clear();
+        assert!(off.validate().is_ok());
+    }
+
+    #[test]
+    fn transport_and_canary_settings_are_validated() {
+        let mut bad = Config::default();
+        bad.warp.netstack_shards = 17;
+        assert!(bad.validate().unwrap_err().contains("netstack_shards"));
+
+        let mut bad = Config::default();
+        bad.health.canary_hosts = vec!["www.cloudflare.com".into()];
+        assert!(bad.validate().unwrap_err().contains("canary_hosts"));
+
+        let mut none = Config::default();
+        none.health.canary_hosts.clear();
+        assert!(none.validate().is_ok(), "留空金丝雀是允许的");
     }
 }

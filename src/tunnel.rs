@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use wireguard_netstack::{
-    ManagedTunnel, TcpConnection as NetstackTcpConnection, UdpHandle as NetstackUdpHandle,
-    WireGuardConfig,
+    ManagedTunnel, NetStack, StandbyTransport, TcpConnection as NetstackTcpConnection,
+    UdpHandle as NetstackUdpHandle, WireGuardConfig,
 };
 
 /// 上游 TCP 连接租约。除了 netstack socket，还持有创建它的
@@ -164,20 +164,60 @@ fn retirement_delay(age: Duration, policy: GenerationPolicy, reason: ReplaceReas
         .max(MIN_TUNNEL_DRAIN_GRACE.min(grace))
 }
 
+/// 决定「一条隧道是谁」的那部分配置：密钥、隧道内地址，以及 netstack 的形状。
+///
+/// 两份配置的 `TunnelIdentity` 相同，就意味着新配置可以直接套在**现有的**
+/// netstack 上——只换外层 UDP socket 与 WireGuard 会话即可（见
+/// [`Tunnel::reconnect_in_place`]），不需要再起一条隧道。endpoint 及其候选列表
+/// 刻意不在其中：换 endpoint 正是原地重连要做的事。
+#[derive(Clone, PartialEq, Eq)]
+struct TunnelIdentity {
+    private_key: [u8; 32],
+    peer_public_key: [u8; 32],
+    preshared_key: Option<[u8; 32]>,
+    tunnel_ip: std::net::Ipv4Addr,
+    tunnel_ipv6: Option<std::net::Ipv6Addr>,
+    keepalive_seconds: Option<u16>,
+    mtu: Option<u16>,
+    tcp_buffer_size: Option<usize>,
+    reserved: Option<[u8; 3]>,
+    netstack_shards: Option<usize>,
+}
+
+impl TunnelIdentity {
+    fn of(cfg: &WireGuardConfig) -> Self {
+        Self {
+            private_key: cfg.private_key,
+            peer_public_key: cfg.peer_public_key,
+            preshared_key: cfg.preshared_key,
+            tunnel_ip: cfg.tunnel_ip,
+            tunnel_ipv6: cfg.tunnel_ipv6,
+            keepalive_seconds: cfg.keepalive_seconds,
+            mtu: cfg.mtu,
+            tcp_buffer_size: cfg.tcp_buffer_size,
+            reserved: cfg.reserved,
+            netstack_shards: cfg.netstack_shards,
+        }
+    }
+}
+
 struct TunnelGeneration {
     id: u64,
     managed: ManagedTunnel,
+    /// 建立这个代际时所用配置的身份部分；用于判断新配置能否原地套用。
+    identity: TunnelIdentity,
     retired: CancellationToken,
     created_at: Instant,
 }
 
 impl TunnelGeneration {
-    fn new(managed: ManagedTunnel) -> Self {
+    fn new(connected: ConnectedTunnel) -> Self {
         let id = NEXT_GENERATION_ID.fetch_add(1, Ordering::Relaxed);
         gauge!(M_ACTIVE_TUNNEL_GENERATIONS).increment(1.0);
         Self {
             id,
-            managed,
+            identity: TunnelIdentity::of(&connected.config),
+            managed: connected.managed,
             retired: CancellationToken::new(),
             created_at: Instant::now(),
         }
@@ -244,6 +284,53 @@ pub struct ConnectedTunnel {
     pub config: WireGuardConfig,
 }
 
+impl ConnectedTunnel {
+    /// 通过这条**尚未启用**的候选隧道拨号，用于在切换之前先验证它的出口。
+    pub fn probe_dialer(&self) -> ProbeDialer {
+        ProbeDialer {
+            netstack: self.managed.netstack(),
+            has_ipv6: self.managed.wg_tunnel().tunnel_ipv6().is_some(),
+            _lease: None,
+        }
+    }
+}
+
+/// 绑定到某一条具体隧道（当前活跃的，或还没启用的候选）的探测拨号句柄。
+///
+/// 探测要回答的问题是「**这条**隧道的出口怎么样」，所以不能走
+/// [`Tunnel::dial_tcp`]——那永远拨的是当前活跃代际。
+#[derive(Clone)]
+pub struct ProbeDialer {
+    netstack: Arc<NetStack>,
+    has_ipv6: bool,
+    /// 探测活跃隧道时持有代际租约，保证探测期间它的后台任务不会被回收。
+    _lease: Option<Arc<TunnelGeneration>>,
+}
+
+impl ProbeDialer {
+    pub fn has_ipv6(&self) -> bool {
+        self.has_ipv6
+    }
+
+    pub async fn dial(&self, addr: SocketAddr) -> Result<NetstackTcpConnection> {
+        NetstackTcpConnection::connect(self.netstack.clone(), addr)
+            .await
+            .map_err(|e| Error::Dial {
+                addr,
+                source: Box::new(e),
+            })
+    }
+}
+
+/// [`Tunnel::reconnect_in_place`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InPlaceOutcome {
+    /// 传输层已切到这个 endpoint；netstack 与其上的全部连接原样保留。
+    Switched(SocketAddr),
+    /// 新配置的密钥 / 隧道地址 / netstack 形状变了，无法原地套用，必须整条重建。
+    IdentityChanged,
+}
+
 // Cloudflare WARP WireGuard ingress 的官方端口集合。API 通常返回 2408；部分
 // VPS/运营商会限制该端口，但允许同一 ingress IP 的 IPsec 兼容端口。
 const WARP_WG_FALLBACK_PORTS: [u16; 4] = [2408, 500, 1701, 4500];
@@ -289,16 +376,99 @@ fn endpoint_attempts(cfg: &WireGuardConfig) -> Vec<SocketAddr> {
     attempts
 }
 
+/// 把 `endpoint` 挪到候选列表末尾（列表里只有它一个时保持不变）。
+fn demote_endpoint(attempts: &mut Vec<SocketAddr>, endpoint: SocketAddr) {
+    if attempts.len() > 1 {
+        if let Some(index) = attempts.iter().position(|candidate| *candidate == endpoint) {
+            let demoted = attempts.remove(index);
+            attempts.push(demoted);
+        }
+    }
+}
+
+/// 两份配置是否描述同一条隧道（密钥、隧道地址、netstack 形状都相同）。
+/// 相同则新配置可以经 [`Tunnel::reconnect_in_place`] 原地套用。
+pub fn same_identity(a: &WireGuardConfig, b: &WireGuardConfig) -> bool {
+    TunnelIdentity::of(a) == TunnelIdentity::of(b)
+}
+
 const MAX_PARALLEL_ENDPOINT_ATTEMPTS: usize = 2;
 
-async fn try_endpoint(
-    mut cfg: WireGuardConfig,
-    endpoint: SocketAddr,
-    timeout: Duration,
-) -> (WireGuardConfig, wireguard_netstack::Result<ManagedTunnel>) {
-    cfg.peer_endpoint = endpoint;
-    let result = ManagedTunnel::connect_with_timeout(cfg.clone(), timeout).await;
-    (cfg, result)
+/// 依次（最多两路并行）尝试 `attempts` 里的 endpoint，返回第一个成功的结果。
+///
+/// 每完成一个就补一个，始终最多两路握手：既避免用同一 keypair 无界并发握手，
+/// 又让不同 IP 尽早参与竞争。第一个候选给 10s，其余 5s。全部失败时返回每个
+/// endpoint 的失败原因。
+async fn race_endpoints<T, F, Fut>(
+    attempts: Vec<SocketAddr>,
+    connect: F,
+) -> std::result::Result<(SocketAddr, T), Vec<(SocketAddr, String)>>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr, Duration) -> Fut,
+    Fut: std::future::Future<Output = wireguard_netstack::Result<T>> + Send + 'static,
+{
+    let mut pending = attempts.into_iter().enumerate();
+    let mut probes = tokio::task::JoinSet::new();
+    let spawn_next =
+        |probes: &mut tokio::task::JoinSet<_>,
+         pending: &mut std::iter::Enumerate<std::vec::IntoIter<SocketAddr>>| {
+            if let Some((index, endpoint)) = pending.next() {
+                let timeout = if index == 0 {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(5)
+                };
+                let attempt = connect(endpoint, timeout);
+                probes.spawn(async move { (endpoint, attempt.await) });
+                true
+            } else {
+                false
+            }
+        };
+    for _ in 0..MAX_PARALLEL_ENDPOINT_ATTEMPTS {
+        if !spawn_next(&mut probes, &mut pending) {
+            break;
+        }
+    }
+
+    let mut failures = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        let _ = spawn_next(&mut probes, &mut pending);
+        match joined {
+            Ok((endpoint, Ok(value))) => {
+                probes.shutdown().await;
+                return Ok((endpoint, value));
+            }
+            Ok((endpoint, Err(e))) => {
+                warn!(
+                    peer = %endpoint,
+                    error = %e,
+                    "WireGuard endpoint attempt failed"
+                );
+                failures.push((endpoint, e.to_string()));
+            }
+            // JoinError 没有对应的 endpoint；用 UNSPECIFIED:0 占位，并让它
+            // 落进 firewall_hint 的「非 EPERM」分支从而抑制误报提示。
+            Err(e) => failures.push((
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+                format!("endpoint probe task failed: {e}"),
+            )),
+        }
+    }
+    Err(failures)
+}
+
+fn all_endpoints_failed(failures: &[(SocketAddr, String)]) -> Error {
+    let detail = failures
+        .iter()
+        .map(|(endpoint, message)| format!("{endpoint}: {message}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Error::other(format!(
+        "all WARP WireGuard endpoint candidates failed: {detail}{}",
+        firewall_hint(failures)
+    ))
 }
 
 /// 从错误文案里回捞 `(os error N)` 里的 N。
@@ -410,15 +580,20 @@ fn firewall_hint(failures: &[(SocketAddr, String)]) -> String {
 }
 
 impl Tunnel {
-    /// 用一个已经建联完成的 `ManagedTunnel` 构造。
-    pub fn from_managed(t: ManagedTunnel) -> Arc<Self> {
+    /// 用一条已经建联完成的隧道构造。
+    pub fn from_connected(connected: ConnectedTunnel) -> Arc<Self> {
         Arc::new(Self {
-            inner: ArcSwap::new(Arc::new(Some(Arc::new(TunnelGeneration::new(t))))),
+            inner: ArcSwap::new(Arc::new(Some(Arc::new(TunnelGeneration::new(connected))))),
             generation_policy: GenerationPolicy::default(),
         })
     }
 
-    /// 重新建联，并原子地替换掉原来的隧道。旧隧道的后台任务会随 Drop 被 abort。
+    /// 整条重建：新起一套 WireGuard 会话 + netstack，并原子地替换掉原来的隧道。
+    ///
+    /// 只应在身份（密钥 / 隧道地址）变了的时候使用。身份没变时应当走
+    /// [`Self::reconnect_in_place`]：用同一把密钥同时跑两条隧道，Cloudflare 只会
+    /// 把回程流量发给最近一次认证成功的那个源地址，新旧两套 netstack 会互相
+    /// RST 对方的连接。
     ///
     /// `reason` 决定旧代际的 drain 窗口：故障恢复时旧隧道已经不可用，必须尽快
     /// 把它占用的连接名额还回来，不能按正常刷新那样 drain 5 分钟。
@@ -430,91 +605,95 @@ impl Tunnel {
         info!(?reason, "rebuilding WireGuard tunnel");
         let connected = Self::connect_candidate(cfg).await?;
         let active_config = connected.config.clone();
-        self.replace(connected.managed, reason);
+        self.replace(connected, reason);
         Ok(active_config)
     }
 
-    /// 建立且完成握手的候选隧道，但不改动当前流量。按 DNS/API 返回的 IP 顺序，
-    /// 对每个 IP 尝试原端口及 WARP 备用端口。每次失败的 ManagedTunnel 都会
-    /// 立即 drop 并 abort 自己的后台任务。
-    pub async fn connect_candidate(cfg: WireGuardConfig) -> Result<ConnectedTunnel> {
-        let attempts = endpoint_attempts(&cfg);
-        let original = cfg.peer_endpoint;
-        let mut pending = attempts.into_iter().enumerate();
-        let mut probes = tokio::task::JoinSet::new();
-        let spawn_next =
-            |probes: &mut tokio::task::JoinSet<_>,
-             pending: &mut std::iter::Enumerate<std::vec::IntoIter<SocketAddr>>| {
-                if let Some((index, endpoint)) = pending.next() {
-                    let timeout = if index == 0 {
-                        Duration::from_secs(10)
-                    } else {
-                        Duration::from_secs(5)
-                    };
-                    probes.spawn(try_endpoint(cfg.clone(), endpoint, timeout));
-                    true
-                } else {
-                    false
-                }
-            };
-        for _ in 0..MAX_PARALLEL_ENDPOINT_ATTEMPTS {
-            if !spawn_next(&mut probes, &mut pending) {
-                break;
-            }
+    /// 原地重连：保留 netstack 和上面的全部 TCP/UDP 连接，只换掉外层 UDP socket
+    /// 与 WireGuard 会话。
+    ///
+    /// 这是故障恢复的首选手段。旧实现每次「重连」都新建一个隧道代际并在 15 秒后
+    /// 强制退休旧代际——也就是说，哪怕只是一次探针抖动，所有在途连接都会被切断；
+    /// 而这里换完传输层之后，连接只是经历一次 TCP 重传。
+    ///
+    /// 备用传输层先在旁路完成握手，成功了才切换；全部 endpoint 都握手失败时
+    /// 现有传输层原封不动。
+    ///
+    /// `prefer_other_endpoints`：把当前 endpoint 挪到候选列表末尾。第一次重连
+    /// 仍然先试当前 endpoint（多数故障是本机 NAT 映射或会话状态失效，换个
+    /// socket 重新握手就好）；如果这样重连之后还是不通，说明这个 ingress 握手
+    /// 正常但数据面有问题，下一次就应当优先换一个 IP / 端口。
+    pub async fn reconnect_in_place(
+        &self,
+        cfg: &WireGuardConfig,
+        prefer_other_endpoints: bool,
+    ) -> Result<InPlaceOutcome> {
+        let generation = self.live_generation()?;
+        if generation.identity != TunnelIdentity::of(cfg) {
+            return Ok(InPlaceOutcome::IdentityChanged);
         }
+        let wg = generation.managed.wg_tunnel();
+        let previous = wg.peer_endpoint();
+        let mut attempts = endpoint_attempts(cfg);
+        if prefer_other_endpoints {
+            demote_endpoint(&mut attempts, previous);
+        }
+        let raced = race_endpoints(attempts, |endpoint, timeout| {
+            let wg = wg.clone();
+            async move { wg.prepare_transport(endpoint, timeout).await }
+        })
+        .await;
+        match raced {
+            Ok((endpoint, standby)) => {
+                wg.activate_transport(standby).await;
+                // 让各 shard 立刻跑一轮：积压在发送缓冲里的段不必等重传定时器。
+                generation.managed.netstack().kick();
+                info!(
+                    generation = generation.id,
+                    previous = %previous,
+                    active = %endpoint,
+                    "WireGuard transport reconnected in place; existing connections preserved"
+                );
+                Ok(InPlaceOutcome::Switched(endpoint))
+            }
+            Err(failures) => Err(all_endpoints_failed(&failures)),
+        }
+    }
 
-        let mut failures = Vec::new();
-        while let Some(joined) = probes.join_next().await {
-            // 每完成一个就补一个，始终最多两路握手，避免注册同一 keypair 时的
-            // 无界并发，同时让不同 IP 尽早参与竞争。
-            let _ = spawn_next(&mut probes, &mut pending);
-            match joined {
-                Ok((candidate, Ok(managed))) => {
-                    let endpoint = candidate.peer_endpoint;
-                    probes.shutdown().await;
-                    if endpoint != original {
-                        warn!(
-                            original = %original,
-                            active = %endpoint,
-                            "WireGuard connected through fallback endpoint"
-                        );
-                    }
-                    return Ok(ConnectedTunnel {
-                        managed,
-                        config: candidate,
-                    });
-                }
-                Ok((candidate, Err(e))) => {
-                    let endpoint = candidate.peer_endpoint;
-                    failures.push((endpoint, e.to_string()));
+    /// 建立且完成握手的候选隧道，但不改动当前流量。按 DNS/API 返回的 IP 顺序，
+    /// 对每个 IP 尝试原端口及 WARP 备用端口。
+    ///
+    /// 竞速的是**未确认的握手**，不是整条隧道：只有胜出的那个端点才会向对端
+    /// 确认并起后台任务。此前是两条完整的隧道并行建联、各自确认，而对端只认
+    /// 后确认的那个会话——只要输家比赢家晚确认，赢家就会单向黑洞约 15 秒，
+    /// 健康探针随即失败并再次触发重连。
+    pub async fn connect_candidate(cfg: WireGuardConfig) -> Result<ConnectedTunnel> {
+        let original = cfg.peer_endpoint;
+        let raced = race_endpoints(endpoint_attempts(&cfg), |endpoint, timeout| {
+            let cfg = cfg.clone();
+            async move { StandbyTransport::prepare(&cfg, endpoint, timeout).await }
+        })
+        .await;
+        match raced {
+            Ok((endpoint, standby)) => {
+                if endpoint != original {
                     warn!(
-                        peer = %endpoint,
-                        error = %e,
-                        "WireGuard endpoint attempt failed"
+                        original = %original,
+                        active = %endpoint,
+                        "WireGuard connected through fallback endpoint"
                     );
                 }
-                // JoinError 没有对应的 endpoint；用 UNSPECIFIED:0 占位，并让它
-                // 落进 firewall_hint 的「非 EPERM」分支从而抑制误报提示。
-                Err(e) => failures.push((
-                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                    format!("endpoint probe task failed: {e}"),
-                )),
+                let mut config = cfg;
+                config.peer_endpoint = endpoint;
+                let managed = ManagedTunnel::from_standby(&config, standby).await?;
+                Ok(ConnectedTunnel { managed, config })
             }
+            Err(failures) => Err(all_endpoints_failed(&failures)),
         }
-
-        let detail = failures
-            .iter()
-            .map(|(endpoint, message)| format!("{endpoint}: {message}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        Err(Error::other(format!(
-            "all WARP WireGuard endpoint candidates failed: {detail}{}",
-            firewall_hint(&failures)
-        )))
     }
 
     /// 候选隧道和账号都已验证/持久化后，做最后的原子切换。
-    pub fn replace(&self, new: ManagedTunnel, reason: ReplaceReason) {
+    pub fn replace(&self, new: ConnectedTunnel, reason: ReplaceReason) {
         let new = Arc::new(TunnelGeneration::new(new));
         let old = self.inner.swap(Arc::new(Some(new)));
         if let Some(old) = old.as_ref() {
@@ -527,6 +706,21 @@ impl Tunnel {
                 "previous tunnel generation draining"
             );
         }
+    }
+
+    /// 通过当前活跃隧道拨号的探测句柄。
+    pub fn probe_dialer(&self) -> Result<ProbeDialer> {
+        let generation = self.live_generation()?;
+        Ok(ProbeDialer {
+            netstack: generation.managed.netstack(),
+            has_ipv6: generation.managed.wg_tunnel().tunnel_ipv6().is_some(),
+            _lease: Some(generation),
+        })
+    }
+
+    /// 旧代际按 `reason` 对应的窗口 drain 多久后会被强制退休。
+    pub fn drain_grace(&self, reason: ReplaceReason) -> Duration {
+        self.generation_policy.grace_for(reason)
     }
 
     /// 距上次成功的 WireGuard 握手过了多久；从未握手成功时为 `None`。
@@ -667,7 +861,64 @@ mod tests {
             keepalive_seconds: Some(25),
             mtu: Some(1280),
             tcp_buffer_size: Some(4096),
+            reserved: Some([1, 2, 3]),
+            netstack_shards: Some(2),
         }
+    }
+
+    /// 原地重连的前提是「身份没变」。endpoint 及其候选列表不属于身份——换
+    /// endpoint 正是原地重连要做的事；而密钥、隧道地址、reserved、MTU 任何一项
+    /// 变了，都必须整条重建。
+    #[test]
+    fn tunnel_identity_ignores_endpoints_but_tracks_everything_else() {
+        let base = config_with_candidates();
+        let identity = TunnelIdentity::of(&base);
+
+        let mut moved = base.clone();
+        moved.peer_endpoint = "162.159.193.1:500".parse().unwrap();
+        moved.peer_endpoint_candidates.clear();
+        assert!(identity == TunnelIdentity::of(&moved));
+
+        let mut rekeyed = base.clone();
+        rekeyed.private_key = [9u8; 32];
+        assert!(identity != TunnelIdentity::of(&rekeyed));
+
+        let mut readdressed = base.clone();
+        readdressed.tunnel_ip = Ipv4Addr::new(172, 16, 0, 3);
+        assert!(identity != TunnelIdentity::of(&readdressed));
+
+        let mut reserved = base.clone();
+        reserved.reserved = None;
+        assert!(identity != TunnelIdentity::of(&reserved));
+
+        let mut mtu = base.clone();
+        mtu.mtu = Some(1420);
+        assert!(identity != TunnelIdentity::of(&mtu));
+
+        assert!(same_identity(&base, &moved));
+        assert!(!same_identity(&base, &rekeyed));
+    }
+
+    #[test]
+    fn demoting_the_current_endpoint_moves_it_last() {
+        let cfg = config_with_candidates();
+        let mut attempts = endpoint_attempts(&cfg);
+        let total = attempts.len();
+        let current = cfg.peer_endpoint;
+        assert_eq!(attempts[0], current);
+        demote_endpoint(&mut attempts, current);
+        assert_eq!(attempts.len(), total);
+        assert_eq!(*attempts.last().unwrap(), current);
+        assert_ne!(attempts[0], current);
+
+        // 只有一个候选时不能把它挪没了。
+        let mut only = vec![current];
+        demote_endpoint(&mut only, current);
+        assert_eq!(only, vec![current]);
+        // 不在列表里的 endpoint：不变。
+        let mut untouched = endpoint_attempts(&cfg);
+        demote_endpoint(&mut untouched, "9.9.9.9:1".parse().unwrap());
+        assert_eq!(untouched, endpoint_attempts(&cfg));
     }
 
     #[test]

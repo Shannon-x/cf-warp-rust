@@ -29,11 +29,21 @@ pub const MIN_SAMPLES: u64 = 20;
 /// 而正常业务的失败率通常在 0.05 以下，两者之间有很宽的安全带。
 pub const FAIL_RATIO: f64 = 0.8;
 
+/// 「探针失败但业务明明在走」的反证门槛：确认窗口内至少有这么多次业务拨号成功。
+///
+/// 探针目标只有三个固定 IP，它们自己出问题（被对端限流、anycast 抖动）并不
+/// 代表隧道坏了。如果同一时间段里真实业务仍在成功建连，隧道显然是通的。
+pub const FLOWING_MIN_SUCCESSES: u64 = 5;
+
 /// 业务拨号的成败计数。每轮健康探针取走并清零。
 #[derive(Debug, Default)]
 pub struct EgressStats {
     ok: AtomicU64,
     failed: AtomicU64,
+    /// 自启动以来的累计值，永不清零。用于在不打扰上面那个「每轮窗口」的前提下，
+    /// 对任意一小段时间做差分（见 [`EgressStats::totals`]）。
+    ok_total: AtomicU64,
+    failed_total: AtomicU64,
 }
 
 /// 一个评估窗口的快照。
@@ -65,6 +75,19 @@ impl EgressWindow {
     pub fn is_degraded(&self) -> bool {
         self.has_quorum() && self.fail_ratio() >= FAIL_RATIO
     }
+
+    /// 这段时间里业务是否确实在成功建连（成功数够多，且成功多于失败）。
+    pub fn is_flowing(&self) -> bool {
+        self.ok >= FLOWING_MIN_SUCCESSES && self.ok > self.failed
+    }
+
+    /// `self` 相对更早的累计快照 `earlier` 的增量。
+    pub fn since(&self, earlier: EgressWindow) -> EgressWindow {
+        EgressWindow {
+            ok: self.ok.saturating_sub(earlier.ok),
+            failed: self.failed.saturating_sub(earlier.failed),
+        }
+    }
 }
 
 impl EgressStats {
@@ -74,9 +97,22 @@ impl EgressStats {
 
     /// 记录一次业务拨号的最终结果（happy-eyeballs 全部候选耗尽后的结论）。
     pub fn record(&self, success: bool) {
-        let counter = if success { &self.ok } else { &self.failed };
+        let (window, total) = if success {
+            (&self.ok, &self.ok_total)
+        } else {
+            (&self.failed, &self.failed_total)
+        };
         // Relaxed 足够：这些计数之间没有顺序依赖，读侧只关心量级。
-        counter.fetch_add(1, Ordering::Relaxed);
+        window.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 自启动以来的累计成败数。两次调用的差值就是这段时间内的业务拨号情况。
+    pub fn totals(&self) -> EgressWindow {
+        EgressWindow {
+            ok: self.ok_total.load(Ordering::Relaxed),
+            failed: self.failed_total.load(Ordering::Relaxed),
+        }
     }
 
     /// 取走当前窗口并清零，供下一轮重新累计。
@@ -135,6 +171,26 @@ mod tests {
         assert_eq!(second, EgressWindow { ok: 0, failed: 0 });
         assert!(!second.has_quorum());
         assert_eq!(second.fail_ratio(), 0.0);
+    }
+
+    #[test]
+    fn totals_are_cumulative_and_independent_of_the_window() {
+        let stats = EgressStats::new();
+        let before = stats.totals();
+        for _ in 0..6 {
+            stats.record(true);
+        }
+        stats.record(false);
+        // 取走每轮窗口不影响累计值。
+        assert_eq!(stats.take_window(), EgressWindow { ok: 6, failed: 1 });
+        let delta = stats.totals().since(before);
+        assert_eq!(delta, EgressWindow { ok: 6, failed: 1 });
+        assert!(delta.is_flowing());
+
+        // 成功数不够、或失败多于成功，都不能算「业务在走」。
+        assert!(!EgressWindow { ok: 4, failed: 0 }.is_flowing());
+        assert!(!EgressWindow { ok: 6, failed: 9 }.is_flowing());
+        assert!(!EgressWindow { ok: 0, failed: 0 }.is_flowing());
     }
 
     #[test]

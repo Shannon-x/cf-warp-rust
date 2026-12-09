@@ -1,6 +1,6 @@
 [package]
 name = "warp-rust"
-version = "0.4.8"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.91"
 license = "GPL-3.0-or-later"
@@ -46,6 +46,13 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
 # Config hot-reload (M3)
 notify = "8"
+
+# 出口 IP 信誉探测：经隧道对 Google 发起 HTTPS 请求。这三个 crate 本来就在
+# 依赖树里（warp-wireguard-gen 的 reqwest 使用同一套 rustls + ring），这里只是
+# 直接使用它们，不引入新的 TLS 栈。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1.0"
 
 # Util
 arc-swap = "1"

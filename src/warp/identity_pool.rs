@@ -30,6 +30,11 @@ impl IdentityPool {
         Ok(Self { files, next_idx: 0 })
     }
 
+    /// 池里的全部身份文件（按字典序）。
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.files
+    }
+
     /// 返回下一个身份文件（round-robin）。空池返回 `None`。
     pub fn next_identity(&mut self) -> Option<PathBuf> {
         if self.files.is_empty() {

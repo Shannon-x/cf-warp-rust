@@ -3,11 +3,31 @@
 //! This module provides a TCP/IP stack that runs entirely in userspace,
 //! routing packets through our WireGuard tunnel.
 //!
-//! # LOCK DISCIPLINE（warp-rust fork v0.4.0）
+//! # SHARDING（warp-rust fork v0.5.0）
 //!
-//! `NetStackInner` 被一把全局 `parking_lot::Mutex` 守着。这把锁是高并发下
-//! 最大的串行化瓶颈 —— **每条连接的 read / write / poll / push_rx 都要争
-//! 这同一把锁**。规则：
+//! smoltcp 是为嵌入式写的：`Interface::poll` 对**每个入站包**线性扫描整个
+//! `SocketSet` 找接收者，对出站则反复整表扫描直到没有 socket 还有包要发。
+//! 再加上一把全局锁，单个 netstack 的每包开销随连接数线性增长，所有连接的
+//! read / write / poll 又都串行在这一把锁上——这是此前「上万连接就卡死」的
+//! 真实天花板，调大 `max_concurrent_connections` 无济于事。
+//!
+//! 现在一个 [`NetStack`] 由 N 个 [`Shard`] 组成，每个 shard 有独立的
+//! `Interface` + `SocketSet` + 锁 + poll loop（各自一个 tokio task，可以跑在
+//! 不同的核上）。它们共用**同一条** WireGuard 会话，所以不涉及「单 keypair 多
+//! session」的兼容性问题：
+//!
+//! - TCP 连接按「最空的 shard」分配，本地端口满足 `port % N == shard`；
+//! - 入站的未分片 TCP 段按目的端口分流到对应 shard（见 [`shard_for_packet`]）；
+//! - UDP socket、ICMP、IP 分片一律落在 shard 0，行为与单 stack 时完全一致；
+//! - 各 shard 的出站包汇入同一个 WireGuard 发送队列。
+//!
+//! N 个 shard 让每包扫描的 socket 数降到 1/N，同时并行度升到 N，容量大致按
+//! N² 增长。
+//!
+//! # LOCK DISCIPLINE
+//!
+//! 每个 shard 的 `NetStackInner` 被一把 `parking_lot::Mutex` 守着，该 shard 上
+//! 每条连接的 read / write / poll / push_rx 都要争这把锁。规则：
 //!
 //! 1. 锁内**只允许** smoltcp 状态机操作：socket get/get_mut、`interface.poll`、
 //!    `interface.context`、`sockets.add/remove`、`rx_queue.push/pop`、
@@ -21,8 +41,14 @@
 //!    `send_with_state` / `recv_with_state` 等组合 API**，一次拿锁做完
 //!    多件事，避免一个 hot path 三次进出锁。
 //!
-//! 更进一步的 sharded NetStack 需要先验证 Cloudflare WARP 单 keypair 多
-//! session 兼容性；未验证前保持单 stack，并通过每 socket 事件唤醒压低锁竞争。
+//! # 连接关闭（orphan linger）
+//!
+//! `TcpConnection` 被 drop 时不再「close → 整表 poll → 立刻 remove」。那样做
+//! 有两个问题：每次关闭都在调用方线程上持锁跑一次 O(N) 的 poll；更严重的是
+//! 发送缓冲里对端窗口还没放行的数据会随 socket 一起被丢掉（上传尾部被静默
+//! 截断），FIN 丢了也不会重传。现在关闭后的 socket 作为「孤儿」留给 poll loop
+//! 收尾：数据与 FIN 被对端确认后立即回收，最多停留 [`ORPHAN_LINGER`]，超时则
+//! 发 RST 强制回收。
 
 use crate::error::{Error, Result};
 use crate::wireguard::WireGuardTunnel;
@@ -43,6 +69,7 @@ use smoltcp::wire::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -62,50 +89,136 @@ pub const DEFAULT_MTU: usize = 1280;
 /// 上层配置调大；高并发服务不应默认按 1MiB/方向预分配。
 pub const DEFAULT_TCP_BUFFER_SIZE: usize = 256 * 1024;
 
+/// shard 数量上限。再多收益递减，而每个 shard 都有一个常驻 poll task。
+pub const MAX_SHARDS: usize = 16;
+/// 自动模式下的 shard 上限：按核数取，但不超过这个值。
+const AUTO_MAX_SHARDS: usize = 8;
+
 // 用户态 stack 不与宿主内核端口空间冲突；使用 Linux 常见动态范围
 // 32768..=65535，让 16384 并发配合 2 路 Happy Eyeballs 仍有完整容量。
 const EPHEMERAL_PORT_START: u16 = 32_768;
 const EPHEMERAL_PORT_COUNT: usize = 32_768;
 const MAX_DEVICE_QUEUE_PACKETS: usize = 8192;
 
+/// 已关闭的 TCP socket 最多再停留多久，用来把缓冲里的数据和 FIN 可靠送达。
+const ORPHAN_LINGER: Duration = Duration::from_secs(5);
+/// 每个 shard 同时收尾的孤儿 socket 上限。隧道失联时没有任何 FIN 会被确认，
+/// 不设上限的话孤儿会连同它们的收发缓冲一起堆到 linger 到期。
+const MAX_ORPHANS_PER_SHARD: usize = 256;
+
+/// 把请求的 shard 数解析成实际值：0 表示按 CPU 核数自动选择。
+pub fn resolve_shard_count(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, AUTO_MAX_SHARDS)
+    } else {
+        requested.clamp(1, MAX_SHARDS)
+    }
+}
+
+/// 入站 IP 包应当交给哪个 shard。
+///
+/// 只有**未分片的 TCP 段**按目的端口分流；其余一律交给 shard 0：
+/// - UDP：全部 UDP socket 都建在 shard 0；
+/// - IP 分片：非首片不带传输层头，必须和首片落在同一个 Interface 才能重组；
+/// - ICMP 以及带扩展头的 IPv6：smoltcp 不会把它们派发给 TCP socket。
+///
+/// 与 [`EphemeralPortAllocator`] 的约定是同一条：`port % shards == shard`。
+pub(crate) fn shard_for_packet(packet: &[u8], shards: usize) -> usize {
+    const TCP: u8 = 6;
+    if shards <= 1 || packet.is_empty() {
+        return 0;
+    }
+    match packet[0] >> 4 {
+        4 => {
+            if packet.len() < 20 || packet[9] != TCP {
+                return 0;
+            }
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            // 低 14 位 = MF 标志 + 13 位分片偏移；任一非零即为分片。
+            let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff;
+            if fragment != 0 || header_len < 20 || packet.len() < header_len + 4 {
+                return 0;
+            }
+            let port = u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]);
+            usize::from(port) % shards
+        }
+        6 => {
+            if packet.len() < 44 || packet[6] != TCP {
+                return 0;
+            }
+            let port = u16::from_be_bytes([packet[42], packet[43]]);
+            usize::from(port) % shards
+        }
+        _ => 0,
+    }
+}
+
 /// 固定大小的临时端口分配器。旧实现每次随机抽一个端口，在大量连接到同一目标时
 /// 很快发生生日碰撞，生成相同四元组；smoltcp 随后会把回包交给错误的 socket。
-/// 位图保证端口在释放前绝不复用，也不会为了追踪端口产生额外堆分配。
+/// 位图保证端口在释放前绝不复用。
+///
+/// 每个 shard 只分配满足 `port % stride == residue` 的端口，入站包据此就能
+/// 仅凭目的端口算出所属 shard，无需任何共享的连接表。
 struct EphemeralPortAllocator {
-    used: [u64; EPHEMERAL_PORT_COUNT / 64],
+    used: Box<[u64]>,
+    /// 本分配器拥有的端口个数。
+    slots: usize,
     next: usize,
+    /// 范围内第一个属于本分配器的端口。
+    first: usize,
+    stride: usize,
 }
 
 impl EphemeralPortAllocator {
-    fn new() -> Self {
+    fn new(residue: usize, stride: usize) -> Self {
+        let stride = stride.max(1);
+        let start = usize::from(EPHEMERAL_PORT_START);
+        let end = start + EPHEMERAL_PORT_COUNT;
+        let first = start + (residue % stride + stride - start % stride) % stride;
+        let slots = if first >= end {
+            0
+        } else {
+            (end - first).div_ceil(stride)
+        };
         Self {
-            used: [0; EPHEMERAL_PORT_COUNT / 64],
-            next: (rand::random::<u16>() as usize) % EPHEMERAL_PORT_COUNT,
+            used: vec![0u64; slots.div_ceil(64)].into_boxed_slice(),
+            slots,
+            next: (rand::random::<u16>() as usize) % slots.max(1),
+            first,
+            stride,
         }
     }
 
+    fn capacity(&self) -> usize {
+        self.slots
+    }
+
     fn allocate(&mut self) -> Option<u16> {
-        for offset in 0..EPHEMERAL_PORT_COUNT {
-            let idx = (self.next + offset) % EPHEMERAL_PORT_COUNT;
+        for offset in 0..self.slots {
+            let idx = (self.next + offset) % self.slots;
             let word = idx / 64;
             let bit = 1u64 << (idx % 64);
             if self.used[word] & bit == 0 {
                 self.used[word] |= bit;
-                self.next = (idx + 1) % EPHEMERAL_PORT_COUNT;
-                return Some(EPHEMERAL_PORT_START + idx as u16);
+                self.next = (idx + 1) % self.slots;
+                return Some((self.first + idx * self.stride) as u16);
             }
         }
         None
     }
 
     fn release(&mut self, port: u16) {
-        let Some(idx) = port
-            .checked_sub(EPHEMERAL_PORT_START)
-            .map(usize::from)
-            .filter(|idx| *idx < EPHEMERAL_PORT_COUNT)
-        else {
+        let port = usize::from(port);
+        if port < self.first || !(port - self.first).is_multiple_of(self.stride) {
             return;
-        };
+        }
+        let idx = (port - self.first) / self.stride;
+        if idx >= self.slots {
+            return;
+        }
         self.used[idx / 64] &= !(1u64 << (idx % 64));
     }
 }
@@ -274,6 +387,16 @@ struct NetStackInner {
     device: VirtualDevice,
     sockets: SocketSet<'static>,
     signals: HashMap<SocketHandle, Arc<SocketSignals>>,
+    /// 已被上层关闭、等待 poll loop 收尾回收的 TCP socket。见模块顶部说明。
+    orphans: VecDeque<Orphan>,
+}
+
+/// 一个正在收尾的 TCP socket。
+struct Orphan {
+    handle: SocketHandle,
+    local_port: u16,
+    /// 超过这个时刻仍未收尾完毕就 abort（发 RST）。
+    deadline: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -285,8 +408,11 @@ struct SocketSignals {
     udp_write: tokio::sync::Notify,
 }
 
-/// A userspace TCP/IP network stack.
-pub struct NetStack {
+/// 一个 shard：独立的 smoltcp Interface + SocketSet + 锁 + poll loop。
+///
+/// 见模块顶部 SHARDING 一节。
+pub(crate) struct Shard {
+    index: usize,
     inner: Mutex<NetStackInner>,
     wg_tunnel: Arc<WireGuardTunnel>,
     /// Sender to queue packets for transmission through WireGuard.
@@ -294,14 +420,17 @@ pub struct NetStack {
     tcp_buffer_size: usize,
     /// PERF-2（warp-rust fork）：事件驱动 poll —— rx/read/write 路径唤醒 poll loop
     poll_notify: tokio::sync::Notify,
-    /// TCP 与 UDP 分属不同的传输层端口空间，各自独立分配。
+    /// 本 shard 拥有的 TCP 临时端口（`port % shard_count == index`）。
     tcp_ports: Mutex<EphemeralPortAllocator>,
+    /// UDP 端口空间。全部 UDP socket 都建在 shard 0 上，其余 shard 的这个分配器不会被用到。
     udp_ports: Mutex<EphemeralPortAllocator>,
+    /// 本 shard 上活跃的 TCP socket 数（含正在收尾的孤儿），用于新连接挑选最空的 shard。
+    tcp_sockets: AtomicUsize,
 }
 
-impl NetStack {
-    /// Create a new network stack backed by a WireGuard tunnel.
-    pub fn new(wg_tunnel: Arc<WireGuardTunnel>) -> Arc<Self> {
+impl Shard {
+    /// 创建第 `index` 个 shard（共 `shard_count` 个）。
+    fn new(wg_tunnel: Arc<WireGuardTunnel>, index: usize, shard_count: usize) -> Arc<Self> {
         let tunnel_ip = wg_tunnel.tunnel_ip();
         let tunnel_ipv6 = wg_tunnel.tunnel_ipv6();
         let mtu = wg_tunnel.mtu() as usize;
@@ -337,7 +466,11 @@ impl NetStack {
                         128,
                     ))
                     .expect("push tunnel v6 cidr");
-                log::info!("netstack 配置双栈：v4={} v6={}", tunnel_ip, v6);
+                log::debug!(
+                    "netstack shard {index} 配置双栈：v4={} v6={}",
+                    tunnel_ip,
+                    v6
+                );
             }
         });
 
@@ -361,16 +494,19 @@ impl NetStack {
             device,
             sockets,
             signals: HashMap::new(),
+            orphans: VecDeque::new(),
         };
 
         Arc::new(Self {
+            index,
             inner: Mutex::new(inner),
             wg_tunnel,
             wg_tx,
             tcp_buffer_size,
             poll_notify: tokio::sync::Notify::new(),
-            tcp_ports: Mutex::new(EphemeralPortAllocator::new()),
-            udp_ports: Mutex::new(EphemeralPortAllocator::new()),
+            tcp_ports: Mutex::new(EphemeralPortAllocator::new(index, shard_count)),
+            udp_ports: Mutex::new(EphemeralPortAllocator::new(0, 1)),
+            tcp_sockets: AtomicUsize::new(0),
         })
     }
 
@@ -385,9 +521,9 @@ impl NetStack {
             Some(port) => Ok(port),
             None => {
                 // 这是单实例的架构天花板，不是配置能调大的东西：端口池固定
-                // 32768 个。撞上它说明并发 TCP 连接已接近该上限，唯一的出路是
-                // 横向拆分（多实例 + 上游负载均衡），所以错误信息必须说清楚，
-                // 不能让运维以为再调大 max_concurrent_connections 就行。
+                // 32768 个，按 shard 均分。新连接总是落在最空的 shard 上，所以
+                // 撞上它说明并发 TCP 连接已接近总上限，唯一的出路是横向拆分
+                // （多实例 + 上游负载均衡），错误信息必须说清楚。
                 metrics::counter!(
                     "warp_rust_ephemeral_port_exhausted_total",
                     "proto" => "tcp"
@@ -450,6 +586,7 @@ impl NetStack {
         // 分配都 +1，remove_socket 每次 -1，严格配对。若活跃连接数平稳而此 gauge 仍
         // 单调上升，即为 socket（含 2×tcp_buffer_size buffer）泄漏的直接信号。
         metrics::gauge!("warp_rust_netstack_sockets_active").increment(1.0);
+        self.tcp_sockets.fetch_add(1, Ordering::Relaxed);
         handle
     }
 
@@ -536,37 +673,6 @@ impl NetStack {
         Ok(local_port)
     }
 
-    /// Check if a TCP socket is connected.
-    pub fn is_connected(&self, handle: SocketHandle) -> bool {
-        let inner = self.inner.lock();
-        let socket = inner.sockets.get::<TcpSocket>(handle);
-        socket.state() == TcpState::Established
-    }
-
-    /// Check if a TCP socket can send data.
-    pub fn can_send(&self, handle: SocketHandle) -> bool {
-        let inner = self.inner.lock();
-        let socket = inner.sockets.get::<TcpSocket>(handle);
-        socket.can_send()
-    }
-
-    /// Check if a TCP socket can receive data.
-    pub fn can_recv(&self, handle: SocketHandle) -> bool {
-        let inner = self.inner.lock();
-        let socket = inner.sockets.get::<TcpSocket>(handle);
-        let can = socket.can_recv();
-        let recv_queue = socket.recv_queue();
-        if recv_queue > 0 {
-            log::debug!(
-                "Socket can_recv={}, recv_queue={}, state={:?}",
-                can,
-                recv_queue,
-                socket.state()
-            );
-        }
-        can
-    }
-
     /// Check if a TCP socket may send data (connection in progress or established).
     pub fn may_send(&self, handle: SocketHandle) -> bool {
         let inner = self.inner.lock();
@@ -633,31 +739,18 @@ impl NetStack {
         Ok((n, may))
     }
 
-    /// Send data on a TCP socket.
-    pub fn send(&self, handle: SocketHandle, data: &[u8]) -> Result<usize> {
-        let mut inner = self.inner.lock();
-        let socket = inner.sockets.get_mut::<TcpSocket>(handle);
-
-        socket
-            .send_slice(data)
-            .map_err(|e| Error::TcpSend(e.to_string()))
-    }
-
-    /// Receive data from a TCP socket.
-    pub fn recv(&self, handle: SocketHandle, buffer: &mut [u8]) -> Result<usize> {
-        let mut inner = self.inner.lock();
-        let socket = inner.sockets.get_mut::<TcpSocket>(handle);
-
-        socket
-            .recv_slice(buffer)
-            .map_err(|e| Error::TcpRecv(e.to_string()))
-    }
-
     /// Close a TCP socket.
     pub fn close(&self, handle: SocketHandle) {
         let mut inner = self.inner.lock();
         let socket = inner.sockets.get_mut::<TcpSocket>(handle);
         socket.close();
+    }
+
+    /// Abort a TCP socket：状态立刻变为 Closed，下一轮 poll 发出一个 RST。
+    pub fn abort(&self, handle: SocketHandle) {
+        let mut inner = self.inner.lock();
+        let socket = inner.sockets.get_mut::<TcpSocket>(handle);
+        socket.abort();
     }
 
     /// Remove a socket from the socket set.
@@ -669,6 +762,91 @@ impl NetStack {
         }
         // 与 create_*_socket 的 increment 配对，见 `warp_rust_netstack_sockets_active`。
         metrics::gauge!("warp_rust_netstack_sockets_active").decrement(1.0);
+    }
+
+    /// 立即移除一个 TCP socket 并归还它的端口（不发 FIN/RST）。只用于还没建立
+    /// 起来的连接（SynSent）以及孤儿队列满时的兜底。
+    fn remove_tcp_socket(&self, handle: SocketHandle, local_port: Option<u16>) {
+        self.remove_socket(handle);
+        self.tcp_sockets.fetch_sub(1, Ordering::Relaxed);
+        if let Some(port) = local_port {
+            self.release_tcp_port(port);
+        }
+    }
+
+    /// 上层放弃一条已建立的 TCP 连接：发起关闭，并把 socket 交给 poll loop 收尾。
+    ///
+    /// 这里**不**在调用方线程上 poll。发送缓冲里的数据与 FIN 由 poll loop 负责
+    /// 送达与重传，对端确认后在 [`Self::reap_orphans`] 里回收。
+    ///
+    /// 已经是 `Closed` 的 socket（对端 RST，或上层刚调过 `abort()`）同样走孤儿
+    /// 队列而不是就地移除：`abort()` 的 RST 要等下一轮 `Interface::poll` 才会
+    /// 发出，就地移除会把它吞掉。这类 socket 在下一轮 poll 之后立即被回收。
+    fn release_tcp(&self, handle: SocketHandle, local_port: u16) {
+        let evicted = {
+            let mut inner = self.inner.lock();
+            inner.sockets.get_mut::<TcpSocket>(handle).close();
+            // 队列满时挤掉最老的那个——它已经得到过最长的收尾时间。
+            let evicted = if inner.orphans.len() >= MAX_ORPHANS_PER_SHARD {
+                inner.orphans.pop_front()
+            } else {
+                None
+            };
+            inner.orphans.push_back(Orphan {
+                handle,
+                local_port,
+                deadline: std::time::Instant::now() + ORPHAN_LINGER,
+            });
+            evicted
+        };
+        if let Some(orphan) = evicted {
+            metrics::counter!("warp_rust_netstack_orphans_evicted_total").increment(1);
+            self.remove_tcp_socket(orphan.handle, Some(orphan.local_port));
+        }
+        self.kick();
+    }
+
+    /// 回收已经收尾完毕（或超时）的孤儿 socket。必须在持有 `inner` 锁、且刚跑完
+    /// 一次 `Interface::poll` 之后调用；返回被释放的本地端口，由调用方在锁外归还。
+    fn reap_orphans(inner: &mut NetStackInner, freed_ports: &mut Vec<u16>) {
+        if inner.orphans.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let NetStackInner {
+            sockets,
+            signals,
+            orphans,
+            ..
+        } = inner;
+        orphans.retain(|orphan| {
+            let socket = sockets.get_mut::<TcpSocket>(orphan.handle);
+            let done = match socket.state() {
+                // Closed：正常四次挥手走完、对端 RST，或者 abort 的 RST 已经在刚才
+                // 那次 poll 里发出。FinWait2 / TimeWait：我们的数据和 FIN 都已被
+                // 对端确认，没有任何东西还需要重传。
+                TcpState::Closed | TcpState::FinWait2 | TcpState::TimeWait => true,
+                _ if now >= orphan.deadline => {
+                    // 超时仍未送达：abort 把状态置为 Closed，并让 smoltcp 在下一轮
+                    // poll 发一个 RST，告诉对端这条连接是被中止的而不是正常结束；
+                    // 下一轮 reap 看到 Closed 再回收。
+                    socket.abort();
+                    false
+                }
+                _ => false,
+            };
+            if done {
+                sockets.remove(orphan.handle);
+                signals.remove(&orphan.handle);
+                freed_ports.push(orphan.local_port);
+            }
+            !done
+        });
+    }
+
+    /// 正在收尾的孤儿 socket 数量（测试与观测用）。
+    pub fn orphan_count(&self) -> usize {
+        self.inner.lock().orphans.len()
     }
 
     /// 当前 SocketSet 中的 socket 数量（TCP + UDP）。用于观测与泄漏回归测试：
@@ -691,32 +869,51 @@ impl NetStack {
     pub fn poll(&self) -> bool {
         // v0.3.1（Bug #5 (A)）：锁内**只做** smoltcp 状态机推进 +
         // device queue 操作。所有 trace 日志移到锁外（length 已经预先取出）。
+        let mut freed_ports = Vec::new();
         let (processed, tx_packets, rx_queue_len) = {
             let mut inner = self.inner.lock();
             let timestamp = Instant::now();
 
-            // Destructure to allow split borrows
-            let NetStackInner {
-                ref mut interface,
-                ref mut device,
-                ref mut sockets,
-                ref signals,
-            } = *inner;
+            let (processed, rx_queue_len) = {
+                // Destructure to allow split borrows
+                let NetStackInner {
+                    ref mut interface,
+                    ref mut device,
+                    ref mut sockets,
+                    ref signals,
+                    ..
+                } = *inner;
 
-            let rx_queue_len = device.rx_queue.len();
+                let rx_queue_len = device.rx_queue.len();
 
-            // Poll the interface
-            let poll_result = interface.poll(timestamp, device, sockets);
-            let processed = poll_result != PollResult::None;
+                // Poll the interface
+                let poll_result = interface.poll(timestamp, device, sockets);
+                let processed = poll_result != PollResult::None;
 
-            if processed {
-                notify_ready_sockets(sockets, signals);
-            }
+                if processed {
+                    notify_ready_sockets(sockets, signals);
+                }
+                (processed, rx_queue_len)
+            };
+
+            Self::reap_orphans(&mut inner, &mut freed_ports);
 
             // Drain transmitted packets and send through WireGuard
-            let tx_packets = device.drain_tx();
+            let tx_packets = inner.device.drain_tx();
             (processed, tx_packets, rx_queue_len)
         }; // <- lock released here
+
+        if !freed_ports.is_empty() {
+            let freed = freed_ports.len();
+            {
+                let mut ports = self.tcp_ports.lock();
+                for port in freed_ports {
+                    ports.release(port);
+                }
+            }
+            self.tcp_sockets.fetch_sub(freed, Ordering::Relaxed);
+            metrics::gauge!("warp_rust_netstack_sockets_active").decrement(freed as f64);
+        }
 
         if rx_queue_len > 0 {
             log::trace!("NetStack poll: {} packets in rx_queue", rx_queue_len);
@@ -843,6 +1040,26 @@ impl NetStack {
         }
     }
 
+    /// 一次取锁把一批入站包塞进 device 队列，然后唤醒 poll loop。
+    fn push_rx_batch(&self, packets: &mut Vec<BytesMut>) {
+        if packets.is_empty() {
+            return;
+        }
+        let mut dropped = 0u64;
+        {
+            let mut inner = self.inner.lock();
+            for packet in packets.drain(..) {
+                if !inner.device.push_rx(packet) {
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            metrics::counter!("warp_rust_netstack_rx_queue_dropped_total").increment(dropped);
+        }
+        self.kick();
+    }
+
     /// PERF-2 v2（warp-rust fork v0.2.2）：基于 smoltcp `poll_at` 自适应的
     /// 事件驱动 poll loop。
     ///
@@ -891,28 +1108,143 @@ impl NetStack {
             self.poll();
         }
     }
+}
+
+/// A userspace TCP/IP network stack.
+///
+/// 由若干 [`Shard`] 组成，见模块顶部 SHARDING 一节。对外 API 与单 stack 时相同。
+pub struct NetStack {
+    shards: Box<[Arc<Shard>]>,
+    wg_tunnel: Arc<WireGuardTunnel>,
+}
+
+impl NetStack {
+    /// Create a new network stack backed by a WireGuard tunnel.
+    pub fn new(wg_tunnel: Arc<WireGuardTunnel>) -> Arc<Self> {
+        let count = resolve_shard_count(wg_tunnel.netstack_shards());
+        let shards: Vec<Arc<Shard>> = (0..count)
+            .map(|index| Shard::new(wg_tunnel.clone(), index, count))
+            .collect();
+        metrics::gauge!("warp_rust_netstack_shards").set(count as f64);
+        log::info!(
+            "netstack ready: {} shard(s), {} TCP ports per shard, v4={} v6={:?}",
+            count,
+            shards[0].tcp_ports.lock().capacity(),
+            wg_tunnel.tunnel_ip(),
+            wg_tunnel.tunnel_ipv6()
+        );
+        Arc::new(Self {
+            shards: shards.into_boxed_slice(),
+            wg_tunnel,
+        })
+    }
+
+    /// shard 数量。
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// 唤醒全部 shard 的 poll loop。
+    pub fn kick(&self) {
+        for shard in self.shards.iter() {
+            shard.kick();
+        }
+    }
+
+    /// 新 TCP 连接落在当前 TCP socket 最少的 shard 上。
+    fn pick_tcp_shard(&self) -> Arc<Shard> {
+        self.shards
+            .iter()
+            .min_by_key(|shard| shard.tcp_sockets.load(Ordering::Relaxed))
+            .expect("netstack always has at least one shard")
+            .clone()
+    }
+
+    /// 全部 UDP socket 所在的 shard。
+    fn udp_shard(&self) -> &Arc<Shard> {
+        &self.shards[0]
+    }
+
+    /// 当前全部 shard 的 socket 数量之和（TCP + UDP，含正在收尾的孤儿）。
+    pub fn socket_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.socket_count()).sum()
+    }
+
+    /// 已被上层关闭、仍在收尾的 TCP socket 数量。
+    pub fn orphan_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.orphan_count()).sum()
+    }
+
+    /// 推进全部 shard 一轮。返回是否有任何 shard 处理了报文。
+    ///
+    /// 常规路径由每个 shard 自己的 poll loop 驱动；这个入口留给测试和没有后台
+    /// 任务的调用方。
+    pub fn poll(&self) -> bool {
+        let mut processed = false;
+        for shard in self.shards.iter() {
+            processed |= shard.poll();
+        }
+        processed
+    }
+
+    /// Push a received packet (from WireGuard) into the network stack.
+    pub fn push_rx_packet(&self, packet: BytesMut) {
+        let shard = shard_for_packet(&packet, self.shards.len());
+        self.shards[shard].push_rx_packet(packet);
+    }
+
+    /// 运行全部 shard 的 poll loop，每个 shard 一个独立 task，可并行跑在不同核上。
+    /// 本 future 被 drop / abort 时，`JoinSet` 会连带 abort 全部 shard task。
+    pub async fn run_poll_loop(self: &Arc<Self>) -> Result<()> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for shard in self.shards.iter() {
+            let shard = Arc::clone(shard);
+            tasks.spawn(async move { shard.run_poll_loop().await });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) => {
+                    return Err(Error::TunnelCreation(format!(
+                        "netstack shard poll loop failed: {e}"
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Run the receive loop that takes packets from WireGuard and feeds them to the stack.
+    ///
+    /// 成批取包、按 shard 分桶，每个 shard 每批只取一次锁；随后唤醒对应的
+    /// poll loop。不在这里直接 poll，让每个 shard 的状态机只被它自己的 loop 推进。
     pub async fn run_rx_loop(self: &Arc<Self>, mut rx: mpsc::Receiver<BytesMut>) -> Result<()> {
-        while let Some(packet) = rx.recv().await {
-            log::trace!("NetStack received packet ({} bytes)", packet.len());
-            self.push_rx_packet(packet);
-            // 叫 poll loop 立即处理；不在这里直接 poll 是因为 poll 内部要拿
-            // parking_lot::Mutex，如果 rx_loop 和 poll_loop 都频繁抢锁会有
-            // 不必要竞争，让 poll_loop 单线程消费 + 我们 kick 唤醒即可。
-            self.kick();
-        }
+        const RX_BATCH: usize = 256;
+        let shard_count = self.shards.len();
+        let mut batch: Vec<BytesMut> = Vec::with_capacity(RX_BATCH);
+        let mut buckets: Vec<Vec<BytesMut>> = (0..shard_count).map(|_| Vec::new()).collect();
 
-        Ok(())
+        loop {
+            if rx.recv_many(&mut batch, RX_BATCH).await == 0 {
+                return Ok(());
+            }
+            for packet in batch.drain(..) {
+                buckets[shard_for_packet(&packet, shard_count)].push(packet);
+            }
+            for (shard, bucket) in self.shards.iter().zip(buckets.iter_mut()) {
+                shard.push_rx_batch(bucket);
+            }
+        }
     }
 }
 
 /// A TCP connection through our network stack.
 pub struct TcpConnection {
-    /// The network stack backing this connection.
-    pub netstack: Arc<NetStack>,
+    /// 这条连接所在的 shard。
+    shard: Arc<Shard>,
     /// The socket handle for this connection.
-    pub handle: SocketHandle,
+    handle: SocketHandle,
     local_port: u16,
     signals: Arc<SocketSignals>,
 }
@@ -940,7 +1272,7 @@ impl TcpConnection {
     pub async fn connect(netstack: Arc<NetStack>, addr: SocketAddr) -> Result<Self> {
         // connect 成功前兜底回收 socket 的 RAII guard（见上方文档）。
         struct SocketGuard {
-            netstack: Arc<NetStack>,
+            shard: Arc<Shard>,
             handle: SocketHandle,
             local_port: Option<u16>,
             armed: bool,
@@ -948,28 +1280,26 @@ impl TcpConnection {
         impl Drop for SocketGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    self.netstack.remove_socket(self.handle);
-                    if let Some(port) = self.local_port {
-                        self.netstack.release_tcp_port(port);
-                    }
+                    self.shard.remove_tcp_socket(self.handle, self.local_port);
                 }
             }
         }
 
-        let handle = netstack.create_tcp_socket();
-        let signals = netstack.socket_signals(handle);
-        // guard 持一份 Arc clone（仅 refcount +1），与下面 `Self { netstack }` 的移动解耦。
+        // 新连接落在最空的 shard 上；此后它的全部读写只争这个 shard 的锁。
+        let shard = netstack.pick_tcp_shard();
+        let handle = shard.create_tcp_socket();
+        let signals = shard.socket_signals(handle);
         let mut guard = SocketGuard {
-            netstack: Arc::clone(&netstack),
+            shard: Arc::clone(&shard),
             handle,
             local_port: None,
             armed: true,
         };
 
-        let local_port = netstack.connect(handle, addr)?; // Err → guard.drop → remove_socket
+        let local_port = shard.connect(handle, addr)?; // Err → guard.drop → remove
         guard.local_port = Some(local_port);
         // 立即叫 poll loop 把 SYN 发出去
-        netstack.kick();
+        shard.kick();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
@@ -979,31 +1309,31 @@ impl TcpConnection {
             let notified = signals.connect.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let state = netstack.socket_state(handle);
+            let state = shard.socket_state(handle);
             if state == TcpState::Established {
                 guard.armed = false; // 交棒给 TcpConnection::Drop
                 log::debug!("TCP connection established to {}", addr);
                 return Ok(Self {
-                    netstack: Arc::clone(&netstack),
+                    shard: Arc::clone(&shard),
                     handle,
                     local_port,
                     signals: Arc::clone(&signals),
                 });
             }
             if state == TcpState::Closed || state == TcpState::TimeWait {
-                // guard.drop → remove_socket
+                // guard.drop → remove
                 return Err(Error::TcpConnect {
                     addr,
                     message: format!("Connection failed (state: {:?})", state),
                 });
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(Error::TcpTimeout); // guard.drop → remove_socket
+                return Err(Error::TcpTimeout); // guard.drop → remove
             }
             tokio::select! {
                 _ = notified.as_mut() => {}
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(Error::TcpTimeout); // guard.drop → remove_socket
+                    return Err(Error::TcpTimeout); // guard.drop → remove
                 }
             }
         }
@@ -1021,7 +1351,7 @@ impl TcpConnection {
             let notified = self.signals.read.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (n, may_recv) = self.netstack.recv_with_state(self.handle, buf)?;
+            let (n, may_recv) = self.shard.recv_with_state(self.handle, buf)?;
             if n > 0 {
                 return Ok(n);
             }
@@ -1043,12 +1373,10 @@ impl TcpConnection {
             let notified = self.signals.write.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (n, may_send) = self
-                .netstack
-                .send_with_state(self.handle, &data[written..])?;
+            let (n, may_send) = self.shard.send_with_state(self.handle, &data[written..])?;
             if n > 0 {
                 written += n;
-                self.netstack.kick();
+                self.shard.kick();
                 continue;
             }
             if !may_send {
@@ -1072,30 +1400,70 @@ impl TcpConnection {
         Ok(())
     }
 
-    /// Shutdown the connection.
+    /// Shutdown the connection (half-close: 发 FIN，仍可继续接收).
     pub fn shutdown(&self) {
-        self.netstack.close(self.handle);
+        self.shard.close(self.handle);
+        self.shard.kick();
+    }
+
+    /// 立即中止连接：丢弃未发送的数据并向对端发 RST。
+    ///
+    /// 用于「这条连接已经没救」的场景（隧道代际被强制退休、relay 出错）。
+    /// drop 一条被 abort 的连接不会进入 linger。
+    pub fn abort(&self) {
+        self.shard.abort(self.handle);
+        self.shard.kick();
     }
 
     /// Get the socket handle.
     pub fn handle(&self) -> SocketHandle {
         self.handle
     }
+
+    /// 本地临时端口。
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// 这条连接所在 shard 的编号。
+    pub fn shard_index(&self) -> usize {
+        self.shard.index
+    }
+
+    /// 手动推进这条连接所在的 shard 一轮（没有后台 poll loop 的调用方使用）。
+    pub fn poll_stack(&self) -> bool {
+        self.shard.poll()
+    }
+
+    /// 非阻塞读：没有数据时返回 `Ok(0)`，需结合 [`Self::may_recv`] 判断是否 EOF。
+    pub fn try_recv(&self, buf: &mut [u8]) -> Result<usize> {
+        self.shard.recv_with_state(self.handle, buf).map(|(n, _)| n)
+    }
+
+    /// 非阻塞写：返回实际写入发送缓冲的字节数（缓冲满时为 0）。
+    pub fn try_send(&self, data: &[u8]) -> Result<usize> {
+        self.shard
+            .send_with_state(self.handle, data)
+            .map(|(n, _)| n)
+    }
+
+    /// 对端是否还可能发来数据。
+    pub fn may_recv(&self) -> bool {
+        self.shard.may_recv(self.handle)
+    }
+
+    /// 本端是否还能发送数据。
+    pub fn may_send(&self) -> bool {
+        self.shard.may_send(self.handle)
+    }
 }
 
 impl Drop for TcpConnection {
     fn drop(&mut self) {
-        // FIX-1（warp-rust fork）：上游只调 close()，FIN 发出去但 socket（含 64KB
-        // rx + 64KB tx buffer = 128 KB）仍留在 SocketSet 里。每次连接 / 健康探针都
-        // 会泄漏一个 socket，长期跑必然撑爆。
-        //
-        // 修复：close() 标记 FIN → poll() 把 FIN 写到 tx → 立即 remove_socket()
-        // 释放 buffer。本端是 client、远端是 Cloudflare WARP，跳过 TIME-WAIT
-        // 不会引发任何问题（用的是 ephemeral 端口，远端会自行清理对侧 socket）。
-        self.netstack.close(self.handle);
-        self.netstack.poll();
-        self.netstack.remove_socket(self.handle);
-        self.netstack.release_tcp_port(self.local_port);
+        // 发起关闭并把 socket 交给 poll loop 收尾（见模块顶部「连接关闭」一节）。
+        // 历史上这里是 close() → 整表 poll() → 立刻 remove_socket()：既在调用方
+        // 线程上持锁跑 O(N) 的 poll，又会把对端窗口尚未放行的数据随 socket 丢掉。
+        self.shard.release_tcp(self.handle, self.local_port);
     }
 }
 
@@ -1177,16 +1545,16 @@ fn flush_pending_fragments(
     Err(Error::UdpFragmentFlush(MAX_FRAGMENT_FLUSH_ROUNDS))
 }
 
-impl NetStack {
+impl Shard {
     /// 创建一个绑定到 `(tunnel_ip, local_port)` 的 UDP socket。传 `0` 让实现
     /// 从 ephemeral 范围（49152-65535）随机分配一个端口。
     /// v0.2.0：`prefer_v6 = true` 时优先绑 IPv6 tunnel address（如果可用）。
-    pub fn create_udp_socket(self: &Arc<Self>, local_port: u16) -> Result<UdpHandle> {
+    fn create_udp_socket(self: &Arc<Self>, local_port: u16) -> Result<UdpHandle> {
         self.create_udp_socket_with(local_port, false)
     }
 
     /// v0.2.0：可指定 v4 / v6 binding。
-    pub fn create_udp_socket_with(
+    fn create_udp_socket_with(
         self: &Arc<Self>,
         local_port: u16,
         prefer_v6: bool,
@@ -1263,7 +1631,7 @@ impl NetStack {
         log::debug!("UDP socket bound to {}:{}", log_str, port);
 
         Ok(UdpHandle {
-            netstack: Arc::clone(self),
+            shard: Arc::clone(self),
             handle,
             local_port: port,
             allocated_port,
@@ -1306,6 +1674,7 @@ impl NetStack {
             ref mut device,
             ref mut sockets,
             ref signals,
+            ..
         } = *inner;
         let socket = sockets.get_mut::<UdpSocket>(handle);
         match socket.send_slice(payload, endpoint) {
@@ -1363,7 +1732,7 @@ impl NetStack {
 
 /// 一个跑在 netstack 内部的用户态 UDP socket。Drop 时释放底层的 smoltcp socket。
 pub struct UdpHandle {
-    netstack: Arc<NetStack>,
+    shard: Arc<Shard>,
     handle: SocketHandle,
     local_port: u16,
     allocated_port: bool,
@@ -1377,7 +1746,7 @@ impl UdpHandle {
     }
 
     fn max_payload_for(&self, dest: SocketAddr) -> usize {
-        let mtu = self.netstack.wg_tunnel.mtu() as usize;
+        let mtu = self.shard.wg_tunnel.mtu() as usize;
         match dest {
             // IPv4 可由 smoltcp 分片；显式受 8KiB fragmenter 限制，避免超限时
             // smoltcp 只写 debug 后静默返回 Ok。
@@ -1414,9 +1783,9 @@ impl UdpHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            match self.netstack.udp_send_to(self.handle, payload, dest) {
+            match self.shard.udp_send_to(self.handle, payload, dest) {
                 Ok(()) => {
-                    self.netstack.kick();
+                    self.shard.kick();
                     if was_full {
                         metrics::counter!("warp_rust_udp_tx_recovered_total").increment(1);
                     }
@@ -1430,7 +1799,7 @@ impl UdpHandle {
                         was_full = true;
                         metrics::counter!("warp_rust_udp_tx_buffer_full_total").increment(1);
                     }
-                    self.netstack.kick();
+                    self.shard.kick();
                 }
                 Err(e) => {
                     // 分片 flush 失败单独归因：它意味着 WireGuard 出口长期打满，
@@ -1479,7 +1848,7 @@ impl UdpHandle {
             let notified = self.signals.udp_read.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(got) = self.netstack.udp_try_recv(self.handle, buf)? {
+            if let Some(got) = self.shard.udp_try_recv(self.handle, buf)? {
                 return Ok(got);
             }
             let now = tokio::time::Instant::now();
@@ -1500,11 +1869,34 @@ impl UdpHandle {
 
 impl Drop for UdpHandle {
     fn drop(&mut self) {
-        self.netstack.remove_socket(self.handle);
+        self.shard.remove_socket(self.handle);
         if self.allocated_port {
-            self.netstack.release_udp_port(self.local_port);
+            self.shard.release_udp_port(self.local_port);
         }
-        self.netstack.kick();
+        self.shard.kick();
+    }
+}
+
+impl NetStack {
+    /// 创建一个绑定到 `(tunnel_ip, local_port)` 的 UDP socket。传 `0` 让实现
+    /// 从 ephemeral 范围分配一个端口。
+    pub fn create_udp_socket(self: &Arc<Self>, local_port: u16) -> Result<UdpHandle> {
+        self.udp_shard().create_udp_socket(local_port)
+    }
+
+    /// v0.2.0：`prefer_v6 = true` 时优先绑 IPv6 tunnel address（如果可用）。
+    pub fn create_udp_socket_with(
+        self: &Arc<Self>,
+        local_port: u16,
+        prefer_v6: bool,
+    ) -> Result<UdpHandle> {
+        self.udp_shard()
+            .create_udp_socket_with(local_port, prefer_v6)
+    }
+
+    /// 隧道内地址等信息来自这条 WireGuard 隧道。
+    pub fn wg_tunnel(&self) -> &Arc<WireGuardTunnel> {
+        &self.wg_tunnel
     }
 }
 
@@ -1523,6 +1915,13 @@ mod connect_leak_tests {
     async fn test_netstack_and_tunnel(
         tunnel_ipv6: Option<Ipv6Addr>,
     ) -> (Arc<NetStack>, Arc<WireGuardTunnel>) {
+        test_netstack_with_shards(tunnel_ipv6, 2).await
+    }
+
+    async fn test_netstack_with_shards(
+        tunnel_ipv6: Option<Ipv6Addr>,
+        shards: usize,
+    ) -> (Arc<NetStack>, Arc<WireGuardTunnel>) {
         let config = WireGuardConfig {
             private_key: [7u8; 32],
             peer_public_key: [9u8; 32],
@@ -1534,6 +1933,8 @@ mod connect_leak_tests {
             keepalive_seconds: None,
             mtu: Some(1280),
             tcp_buffer_size: Some(4096), // 测试用小 buffer
+            reserved: None,
+            netstack_shards: Some(shards),
         };
         let wg = WireGuardTunnel::new(config)
             .await
@@ -1827,30 +2228,489 @@ mod connect_leak_tests {
             }
         }
     }
-}
-#[test]
-fn ephemeral_allocator_is_collision_free_and_reuses_released_ports() {
-    let mut ports = EphemeralPortAllocator::new();
-    let mut allocated = std::collections::HashSet::new();
-    for _ in 0..EPHEMERAL_PORT_COUNT {
-        let port = ports.allocate().expect("range should have a free port");
-        assert!(
-            allocated.insert(port),
-            "allocator returned duplicate {port}"
-        );
-    }
-    assert!(
-        ports.allocate().is_none(),
-        "full range must report exhaustion"
-    );
 
-    let released: Vec<_> = allocated.iter().copied().take(256).collect();
-    for port in &released {
-        ports.release(*port);
+    // -------------------------------------------------------------------------
+    // 分片 / 关闭路径回归（v0.5.0）
+    // -------------------------------------------------------------------------
+
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Ipv4Repr, TcpControl, TcpRepr, TcpSeqNumber};
+
+    /// 我们发出的一个 TCP 段里测试关心的字段。
+    #[derive(Debug, Clone)]
+    struct Seg {
+        src: Ipv4Address,
+        dst: Ipv4Address,
+        sport: u16,
+        dport: u16,
+        seq: TcpSeqNumber,
+        syn: bool,
+        fin: bool,
+        rst: bool,
+        payload: Vec<u8>,
     }
-    let mut reused = std::collections::HashSet::new();
-    for _ in 0..released.len() {
-        reused.insert(ports.allocate().expect("released port should be reusable"));
+
+    impl Seg {
+        /// 这个段占用的序列号空间末尾（下一个期望的 seq）。
+        fn end(&self) -> TcpSeqNumber {
+            self.seq + self.payload.len() + usize::from(self.syn) + usize::from(self.fin)
+        }
     }
-    assert_eq!(reused.len(), released.len());
+
+    fn parse_segment(bytes: &[u8]) -> Option<Seg> {
+        let ip = Ipv4Packet::new_checked(bytes).ok()?;
+        if ip.next_header() != smoltcp::wire::IpProtocol::Tcp {
+            return None;
+        }
+        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+        Some(Seg {
+            src: ip.src_addr(),
+            dst: ip.dst_addr(),
+            sport: tcp.src_port(),
+            dport: tcp.dst_port(),
+            seq: tcp.seq_number(),
+            syn: tcp.syn(),
+            fin: tcp.fin(),
+            rst: tcp.rst(),
+            payload: tcp.payload().to_vec(),
+        })
+    }
+
+    /// 伪造对端对 `to` 的一个回应段。
+    fn peer_segment(to: &Seg, control: TcpControl, seq: TcpSeqNumber) -> BytesMut {
+        peer_segment_with(to, control, seq, &[])
+    }
+
+    /// 同 [`peer_segment`]，但携带数据。
+    fn peer_segment_with(
+        to: &Seg,
+        control: TcpControl,
+        seq: TcpSeqNumber,
+        payload: &[u8],
+    ) -> BytesMut {
+        let tcp = TcpRepr {
+            src_port: to.dport,
+            dst_port: to.sport,
+            control,
+            seq_number: seq,
+            ack_number: Some(to.end()),
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: (control == TcpControl::Syn).then_some(1200),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload,
+        };
+        let ip = Ipv4Repr {
+            src_addr: to.dst,
+            dst_addr: to.src,
+            next_header: smoltcp::wire::IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let caps = ChecksumCapabilities::default();
+        let mut buf = BytesMut::zeroed(ip.buffer_len() + tcp.buffer_len());
+        let mut ip_packet = Ipv4Packet::new_unchecked(&mut buf[..]);
+        ip.emit(&mut ip_packet, &caps);
+        let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
+        tcp.emit(
+            &mut tcp_packet,
+            &IpAddress::Ipv4(to.dst),
+            &IpAddress::Ipv4(to.src),
+            &caps,
+        );
+        buf
+    }
+
+    /// 推进 netstack 并取走它发出的全部 TCP 段。
+    async fn drain_segments(ns: &NetStack, wg: &WireGuardTunnel) -> Vec<Seg> {
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            ns.poll();
+            while let Some(bytes) = wg.try_take_outgoing_packet().await {
+                if let Some(seg) = parse_segment(&bytes) {
+                    out.push(seg);
+                }
+            }
+        }
+        out
+    }
+
+    /// 对端的初始序列号；SYN-ACK 占掉一个，之后对端的 seq 恒为 `PEER_ISN + 1`。
+    const PEER_ISN: TcpSeqNumber = TcpSeqNumber(7_000);
+    const PEER_SEQ: TcpSeqNumber = TcpSeqNumber(7_001);
+
+    /// 不依赖真实 peer 把一条连接推到 Established：截获 SYN，手工回 SYN-ACK。
+    async fn establish(
+        ns: &Arc<NetStack>,
+        wg: &WireGuardTunnel,
+        addr: SocketAddr,
+    ) -> TcpConnection {
+        let task = {
+            let ns = ns.clone();
+            tokio::spawn(async move { TcpConnection::connect(ns, addr).await })
+        };
+        let syn = loop {
+            tokio::task::yield_now().await;
+            let found = drain_segments(ns, wg).await.into_iter().find(|s| s.syn);
+            if let Some(syn) = found {
+                break syn;
+            }
+        };
+        assert_eq!(syn.dport, addr.port());
+        ns.push_rx_packet(peer_segment(&syn, TcpControl::Syn, PEER_ISN));
+        // 这一轮 poll 处理 SYN-ACK、发出 ACK，并唤醒 connect。
+        drain_segments(ns, wg).await;
+        task.await.expect("connect task join").expect("connect")
+    }
+
+    fn tcp_socket_counter(ns: &NetStack) -> usize {
+        ns.shards
+            .iter()
+            .map(|shard| shard.tcp_sockets.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn tcp_connections_spread_across_shards_and_replies_find_their_shard() {
+        let (ns, wg) = test_netstack_with_shards(None, 2).await;
+        assert_eq!(ns.shard_count(), 2);
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let mut conns = Vec::new();
+        for _ in 0..6 {
+            // establish() 成功本身就证明 SYN-ACK 被分流到了正确的 shard：
+            // 落错 shard 的话那边没有对应 socket，连接永远停在 SynSent。
+            conns.push(establish(&ns, &wg, addr).await);
+        }
+        let mut per_shard = [0usize; 2];
+        for conn in &conns {
+            assert_eq!(
+                usize::from(conn.local_port()) % 2,
+                conn.shard_index(),
+                "本地端口必须编码所属 shard"
+            );
+            per_shard[conn.shard_index()] += 1;
+        }
+        assert_eq!(per_shard, [3, 3], "新连接应当落在最空的 shard 上");
+        assert_eq!(ns.socket_count(), 6);
+        assert_eq!(tcp_socket_counter(&ns), 6);
+    }
+
+    /// drop 一条连接不能丢掉还没发出去的数据：数据和 FIN 由 poll loop 送达，
+    /// 对端确认之后 socket 与端口才被回收。
+    #[tokio::test]
+    async fn dropped_connection_flushes_data_and_fin_before_being_reaped() {
+        let (ns, wg) = test_netstack_with_shards(None, 2).await;
+        let conn = establish(&ns, &wg, "93.184.216.34:80".parse().unwrap()).await;
+        let local_port = conn.local_port();
+
+        conn.write_all(b"tail of an upload").await.expect("write");
+        drop(conn);
+        assert_eq!(
+            ns.orphan_count(),
+            1,
+            "关闭后的 socket 应留给 poll loop 收尾"
+        );
+        assert_eq!(ns.socket_count(), 1);
+
+        let segments = drain_segments(&ns, &wg).await;
+        let payload: Vec<u8> = segments
+            .iter()
+            .flat_map(|s| s.payload.iter().copied())
+            .collect();
+        assert_eq!(payload, b"tail of an upload", "drop 不能截断发送缓冲");
+        let fin = segments
+            .iter()
+            .find(|s| s.fin)
+            .expect("drop 之后必须发出 FIN");
+        assert_eq!(fin.sport, local_port);
+        assert_eq!(ns.orphan_count(), 1, "FIN 未被确认前不能回收");
+
+        // 对端确认数据与 FIN → FinWait2 → 回收。
+        ns.push_rx_packet(peer_segment(fin, TcpControl::None, PEER_SEQ));
+        let after = drain_segments(&ns, &wg).await;
+        assert!(after.iter().all(|s| !s.rst), "正常关闭不应出现 RST");
+        assert_eq!(ns.orphan_count(), 0);
+        assert_eq!(ns.socket_count(), 0);
+        assert_eq!(tcp_socket_counter(&ns), 0);
+    }
+
+    /// 对端一直不确认（隧道失联）时，孤儿在 linger 到期后被 RST 并回收，
+    /// 不会无限期占着缓冲与端口。
+    #[tokio::test]
+    async fn unacked_orphan_is_reset_after_linger() {
+        let (ns, wg) = test_netstack_with_shards(None, 1).await;
+        let conn = establish(&ns, &wg, "93.184.216.34:80".parse().unwrap()).await;
+        drop(conn);
+        let first = drain_segments(&ns, &wg).await;
+        assert!(first.iter().any(|s| s.fin));
+        assert_eq!(ns.orphan_count(), 1);
+
+        // 把 linger 截止时间拨到现在，避免测试真的等 ORPHAN_LINGER。
+        for orphan in ns.shards[0].inner.lock().orphans.iter_mut() {
+            orphan.deadline = std::time::Instant::now();
+        }
+        let segments = drain_segments(&ns, &wg).await;
+        assert!(
+            segments.iter().any(|s| s.rst),
+            "linger 到期必须用 RST 告知对端: {segments:?}"
+        );
+        assert_eq!(ns.orphan_count(), 0);
+        assert_eq!(ns.socket_count(), 0);
+        assert_eq!(tcp_socket_counter(&ns), 0);
+    }
+
+    /// `abort()` 之后立刻 drop：RST 仍然要发出去，然后 socket 被回收。
+    #[tokio::test]
+    async fn aborted_connection_sends_rst_even_if_dropped_immediately() {
+        let (ns, wg) = test_netstack_with_shards(None, 1).await;
+        let conn = establish(&ns, &wg, "93.184.216.34:80".parse().unwrap()).await;
+        conn.abort();
+        drop(conn);
+        let segments = drain_segments(&ns, &wg).await;
+        assert!(segments.iter().any(|s| s.rst), "abort 必须发出 RST");
+        assert!(segments.iter().all(|s| !s.fin));
+        assert_eq!(ns.orphan_count(), 0);
+        assert_eq!(ns.socket_count(), 0);
+    }
+
+    /// 端到端：一条经真实 WireGuard 会话建立的 TCP 连接，在原地重连（换 UDP
+    /// socket + 换会话）之后继续可读可写。这是「重连不再切断现有连接」的核心
+    /// 保证——此前每次重连都会换掉整个 netstack，连接只能等着被掐断。
+    #[tokio::test]
+    async fn established_tcp_connection_survives_in_place_transport_swap() {
+        use crate::wireguard::testutil::{
+            client_config, client_public, spawn_peer, FakePeer, PeerEvent,
+        };
+
+        /// 等到客户端经隧道发出一个满足条件的 TCP 段，返回它的 UDP 源地址。
+        async fn next_segment(
+            peer: &mut FakePeer,
+            want: impl Fn(&Seg) -> bool,
+        ) -> (SocketAddr, Seg) {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), peer.events.recv())
+                    .await
+                    .expect("expected a TCP segment from the client")
+                    .expect("fake peer alive");
+                if let PeerEvent::Ip(from, bytes) = event {
+                    if let Some(seg) = parse_segment(&bytes).filter(|seg| want(seg)) {
+                        return (from, seg);
+                    }
+                }
+            }
+        }
+
+        const RESERVED: [u8; 3] = [0xa1, 0xb2, 0xc3];
+        let mut peer = spawn_peer(client_public(), Some(RESERVED)).await;
+        let tunnel = crate::tunnel::ManagedTunnel::connect(client_config(&peer, Some(RESERVED)))
+            .await
+            .expect("tunnel up");
+        let ns = tunnel.netstack();
+
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let connecting = {
+            let ns = ns.clone();
+            tokio::spawn(async move { TcpConnection::connect(ns, addr).await })
+        };
+        let (old_source, syn) = next_segment(&mut peer, |seg| seg.syn).await;
+        peer.inject
+            .send(peer_segment(&syn, TcpControl::Syn, PEER_ISN))
+            .unwrap();
+        let conn = connecting
+            .await
+            .expect("connect task join")
+            .expect("TCP established through the tunnel");
+
+        conn.write_all(b"before swap").await.expect("write before");
+        let (_, data) = next_segment(&mut peer, |seg| seg.payload.ends_with(b"before swap")).await;
+        peer.inject
+            .send(peer_segment(&data, TcpControl::None, PEER_SEQ))
+            .unwrap();
+
+        // 原地重连：新 socket、新会话，netstack 不动。
+        let wg = tunnel.wg_tunnel();
+        let standby = wg
+            .prepare_transport(peer.addr, Duration::from_secs(5))
+            .await
+            .expect("standby handshake");
+        wg.activate_transport(standby).await;
+
+        // 同一条连接继续可写，报文改从新的 UDP 源地址发出。
+        conn.write_all(b"after swap").await.expect("write after");
+        let (new_source, data) =
+            next_segment(&mut peer, |seg| seg.payload.ends_with(b"after swap")).await;
+        assert_ne!(old_source, new_source, "重连后应当换了 UDP socket");
+        assert_eq!(data.sport, conn.local_port(), "仍然是同一条 TCP 连接");
+
+        // 对端的数据经新传输送达同一条连接。
+        peer.inject
+            .send(peer_segment_with(
+                &data,
+                TcpControl::Psh,
+                PEER_SEQ,
+                b"reply after swap",
+            ))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read after swap must not hang")
+            .expect("read after swap");
+        assert_eq!(&buf[..n], b"reply after swap");
+        assert_eq!(ns.socket_count(), 1);
+
+        drop(conn);
+        tunnel.shutdown().await;
+    }
+
+    /// 孤儿队列有上限：超过上限时最老的被直接移除，内存占用有界。
+    #[tokio::test]
+    async fn orphan_queue_is_bounded() {
+        let (ns, wg) = test_netstack_with_shards(None, 1).await;
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let mut conns = Vec::new();
+        for _ in 0..MAX_ORPHANS_PER_SHARD + 8 {
+            conns.push(establish(&ns, &wg, addr).await);
+        }
+        // 不 poll：没有任何 FIN 会被发出或确认，等价于隧道失联。
+        drop(conns);
+        assert_eq!(ns.orphan_count(), MAX_ORPHANS_PER_SHARD);
+        assert_eq!(ns.socket_count(), MAX_ORPHANS_PER_SHARD);
+        assert_eq!(tcp_socket_counter(&ns), MAX_ORPHANS_PER_SHARD);
+    }
+}
+
+#[cfg(test)]
+mod shard_unit_tests {
+    use super::*;
+
+    fn ipv4_packet(protocol: u8, frag: u16, dst_port: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
+        p[9] = protocol;
+        p[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        p
+    }
+
+    fn ipv6_packet(next_header: u8, dst_port: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 60];
+        p[0] = 0x60;
+        p[6] = next_header;
+        p[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn tcp_segments_are_demuxed_by_destination_port() {
+        for port in [32_768u16, 32_769, 40_001, 65_535] {
+            for shards in [2usize, 3, 8] {
+                let expected = usize::from(port) % shards;
+                assert_eq!(shard_for_packet(&ipv4_packet(6, 0, port), shards), expected);
+                assert_eq!(shard_for_packet(&ipv6_packet(6, port), shards), expected);
+            }
+        }
+        // IPv4 选项会把 TCP 头往后推，端口位置跟着变。
+        let mut with_options = ipv4_packet(6, 0, 0);
+        with_options[0] = 0x46;
+        with_options[26..28].copy_from_slice(&40_003u16.to_be_bytes());
+        assert_eq!(shard_for_packet(&with_options, 4), 40_003 % 4);
+        // DF 标志不是分片。
+        assert_eq!(shard_for_packet(&ipv4_packet(6, 0x4000, 40_001), 2), 1);
+    }
+
+    #[test]
+    fn everything_that_is_not_plain_tcp_goes_to_shard_zero() {
+        // UDP / ICMP
+        assert_eq!(shard_for_packet(&ipv4_packet(17, 0, 40_001), 4), 0);
+        assert_eq!(shard_for_packet(&ipv4_packet(1, 0, 40_001), 4), 0);
+        assert_eq!(shard_for_packet(&ipv6_packet(17, 40_001), 4), 0);
+        // IPv4 分片：MF 置位的首片，以及只有偏移的后续片。
+        assert_eq!(shard_for_packet(&ipv4_packet(6, 0x2000, 40_001), 4), 0);
+        assert_eq!(shard_for_packet(&ipv4_packet(6, 0x00b9, 40_001), 4), 0);
+        // IPv6 扩展头（分片头 = 44）
+        assert_eq!(shard_for_packet(&ipv6_packet(44, 40_001), 4), 0);
+        // 截断 / 空包 / 未知版本
+        assert_eq!(shard_for_packet(&[], 4), 0);
+        assert_eq!(shard_for_packet(&[0x45, 0, 0], 4), 0);
+        assert_eq!(shard_for_packet(&ipv6_packet(6, 40_001)[..43], 4), 0);
+        assert_eq!(shard_for_packet(&[0x10; 64], 4), 0);
+        // 单 shard 时恒为 0。
+        assert_eq!(shard_for_packet(&ipv4_packet(6, 0, 40_001), 1), 0);
+    }
+
+    #[test]
+    fn shard_count_is_clamped() {
+        assert_eq!(resolve_shard_count(1), 1);
+        assert_eq!(resolve_shard_count(5), 5);
+        assert_eq!(resolve_shard_count(1_000), MAX_SHARDS);
+        let auto = resolve_shard_count(0);
+        assert!((1..=AUTO_MAX_SHARDS).contains(&auto));
+    }
+
+    #[test]
+    fn ephemeral_allocator_is_collision_free_and_reuses_released_ports() {
+        let mut ports = EphemeralPortAllocator::new(0, 1);
+        assert_eq!(ports.capacity(), EPHEMERAL_PORT_COUNT);
+        let mut allocated = std::collections::HashSet::new();
+        for _ in 0..EPHEMERAL_PORT_COUNT {
+            let port = ports.allocate().expect("range should have a free port");
+            assert!(
+                allocated.insert(port),
+                "allocator returned duplicate {port}"
+            );
+        }
+        assert!(
+            ports.allocate().is_none(),
+            "full range must report exhaustion"
+        );
+
+        let released: Vec<_> = allocated.iter().copied().take(256).collect();
+        for port in &released {
+            ports.release(*port);
+        }
+        let mut reused = std::collections::HashSet::new();
+        for _ in 0..released.len() {
+            reused.insert(ports.allocate().expect("released port should be reusable"));
+        }
+        assert_eq!(reused.len(), released.len());
+    }
+
+    #[test]
+    fn striped_allocators_partition_the_port_range() {
+        for stride in [2usize, 3, 7, 16] {
+            let mut seen = std::collections::HashSet::new();
+            let mut total = 0usize;
+            for residue in 0..stride {
+                let mut ports = EphemeralPortAllocator::new(residue, stride);
+                total += ports.capacity();
+                while let Some(port) = ports.allocate() {
+                    assert!(port >= EPHEMERAL_PORT_START);
+                    assert_eq!(usize::from(port) % stride, residue);
+                    assert!(seen.insert(port), "port {port} handed out twice");
+                }
+            }
+            assert_eq!(total, EPHEMERAL_PORT_COUNT);
+            assert_eq!(seen.len(), EPHEMERAL_PORT_COUNT);
+        }
+    }
+
+    #[test]
+    fn releasing_a_foreign_port_is_a_no_op() {
+        let mut ports = EphemeralPortAllocator::new(1, 4);
+        let port = ports.allocate().expect("allocate");
+        // 属于别的 shard 的端口、范围外的端口都不能影响本分配器的位图。
+        ports.release(port + 1);
+        ports.release(80);
+        let mut remaining = 0usize;
+        while ports.allocate().is_some() {
+            remaining += 1;
+        }
+        assert_eq!(remaining, ports.capacity() - 1);
+        ports.release(port);
+        assert_eq!(ports.allocate(), Some(port));
+    }
 }
