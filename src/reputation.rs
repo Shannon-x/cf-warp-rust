@@ -9,7 +9,10 @@
 //!
 //! # 判定依据
 //!
-//! Google 拦截一个 IP 时的 HTTP 行为很稳定：搜索请求被 `302` 到
+//! 默认探两个地址：Google 首页和搜索页。两者的拦截是分开判断的——实际出现过首页
+//! 要求人机验证而搜索页照常返回结果的情况，所以不能只探搜索页。
+//!
+//! Google 拦截一个 IP 时的 HTTP 行为很稳定：请求被 `302` 到
 //! `/sorry/index?continue=...`，该页面本身返回 `429`，正文里有
 //! "Our systems have detected unusual traffic from your computer network"。
 //! 判定只看**状态码和跳转地址**，外加正文里那句完整的提示语：
@@ -199,6 +202,13 @@ impl ProbeUrl {
             port,
             path: path.to_owned(),
         })
+    }
+
+    /// 日志里对这个探测目标的称呼：主机名加路径，不带查询串。同一个主机上探多个
+    /// 地址时（默认是首页和搜索页），靠它分清是哪一个出了问题。
+    fn label(&self) -> String {
+        let path = self.path.split(['?', '#']).next().unwrap_or("/");
+        format!("{}{path}", self.host)
     }
 
     /// 把 `{q}` 换成一个随机的常见搜索词。
@@ -536,7 +546,7 @@ pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationCo
             Ok(addrs) => addrs,
             Err(e) => {
                 verdicts.push((
-                    url.host.clone(),
+                    url.label(),
                     Verdict::Inconclusive(format!("DNS 解析失败: {e}")),
                 ));
                 continue;
@@ -557,6 +567,7 @@ pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationCo
                 Ok(response) => {
                     debug!(
                         host = %url.host,
+                        path = %path,
                         family,
                         status = response.status,
                         location = response.location.as_deref().unwrap_or(""),
@@ -566,7 +577,7 @@ pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationCo
                 }
                 Err(e) => Verdict::Inconclusive(e),
             };
-            verdicts.push((format!("{} ({family})", url.host), verdict));
+            verdicts.push((format!("{} ({family})", url.label()), verdict));
         }
     }
     combine(verdicts)
@@ -1047,6 +1058,16 @@ mod tests {
         let bare = ProbeUrl::parse("https://scholar.google.com").unwrap();
         assert_eq!((bare.port, bare.path.as_str()), (443, "/"));
         assert_eq!(bare.request_path(), "/");
+
+        // 日志里的称呼带路径、不带查询串：默认的两个探测目标要能分得开。
+        assert_eq!(url.label(), "www.google.com/search");
+        assert_eq!(bare.label(), "scholar.google.com/");
+        let labels: Vec<String> = ReputationConfig::default()
+            .urls
+            .iter()
+            .map(|raw| ProbeUrl::parse(raw).unwrap().label())
+            .collect();
+        assert_eq!(labels, ["www.google.com/", "www.google.com/search"]);
 
         let custom = ProbeUrl::parse("https://example.com:8443/x").unwrap();
         assert_eq!(custom.port, 8443);

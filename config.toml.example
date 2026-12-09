@@ -33,8 +33,9 @@ register_cooldown = "10m"
 # 1500）时可上调，范围 576..=1420。注意 MTU 只影响大包/传输阶段，对 SYN 建连超时无效。
 mtu = 1280
 # smoltcp TCP socket 单向 buffer。实际每条 TCP 连接约占 2 × 该值。
-# 256KB 在常见 RTT 下兼顾单流吞吐与高并发内存；需要单流极限速度时再调大。
-tcp_buffer_size = 262144
+# 默认 128KB：单连接吞吐约 128KB ÷ RTT（150ms 时约 7Mbps），同样内存下并发翻倍。
+# 需要单流高吞吐时调回 262144；并发上限留空时会按这里的实际值重新推算。
+tcp_buffer_size = 131072
 # v0.5.0：在每个 WireGuard 报文头里携带 WARP 的 client_id（其它客户端配置里的
 # `reserved`）。Cloudflare 靠它识别设备，不带时部分地区会握手超时或断流。
 reserved_bytes = true
@@ -63,8 +64,10 @@ check_interval = "5m"              # 正常情况下的探测间隔（不能小�
 recheck_delay = "20s"              # 发现被标记后多久复核
 confirm_checks = 2                 # 连续几次被标记才换 IP
 timeout = "10s"                    # 单次探测超时
-# 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词
-urls = ["https://www.google.com/search?q={q}&hl=en"]
+# 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词。
+# v0.5.2：默认同时探首页和搜索页——Google 对两者的拦截是分开判断的，
+# 出现过首页要求人机验证而搜索页正常的情况。
+urls = ["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en"]
 max_candidates_per_rotation = 4    # 每轮最多尝试几个候选账户
 rotation_cooldown = "5m"           # 两轮换 IP 的最小间隔；失败时翻倍，封顶 1h
 max_rotations_per_hour = 4         # 每小时最多几轮
@@ -102,15 +105,19 @@ enabled = true
 
 [limits]
 # v0.1.1 起内置 DoS 防护，所有字段都可调
-max_concurrent_connections = 1024   # 同时在飞 SOCKS5 连接上限；满即拒
-max_pending_dials = 128             # 同时建连上限；坏线路重试时限制 socket buffer 峰值
+# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存和下面实际配置的
+# buffer 自适应（目标是连接缓冲占内存的一半，范围 1024..16384，小内存机器按
+# 内存的 75% 封顶），换机器、加内存、改 buffer 都自动跟上。
+# 想钉死某个值就取消下面这行的注释：
+# max_concurrent_connections = 8192
+max_pending_dials = 512             # 同时建连上限；坏线路重试时限制 socket buffer 峰值
 handshake_timeout = "10s"           # SOCKS5 握手 + read_command 总超时
-connect_timeout = "12s"             # 所有上游候选的整体拨号时限
+connect_timeout = "8s"              # 所有上游候选的整体拨号时限
 happy_eyeballs_delay = "200ms"      # 相邻候选错峰启动间隔
 max_dial_candidates = 8              # 单个域名最多尝试的 DNS 地址数
 max_parallel_dials = 2               # 单客户端同时在飞候选上限
 idle_timeout = "300s"               # 双向 relay 的 idle 超时
-relay_buffer_size = 65536           # 每方向 relay buffer；每连接共 128KB
+relay_buffer_size = 32768           # 每方向 relay buffer；每连接共 64KB
 auth_fail_sleep = "1s"              # 鉴权失败后强制延迟，防暴破
 relay_close_grace = "500ms"         # v0.3.2：一侧退出后给对端的优雅窗口；超时 abort 兜底
 

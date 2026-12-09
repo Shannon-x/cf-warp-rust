@@ -698,8 +698,8 @@ bind = "127.0.0.1:9090"
 enabled = false
 
 [limits]
-# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存自适应
-# （约 内存×50% ÷ 每连接 320KiB，范围 1024..16384），换机器/加内存自动跟上。
+# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存和实际配置的
+# buffer 自适应（约 内存×50% ÷ 每连接占用，范围 1024..16384），换机器/加内存自动跟上。
 # 想钉死某个值就取消下面这行的注释：
 # max_concurrent_connections = 8192
 max_pending_dials = 512
