@@ -1,5 +1,5 @@
-//! 出口 IP 信誉监测：发现 WARP 出口 IP 被 Google 当成「异常流量」时通知
-//! supervisor 换 IP。
+//! 出口 IP 信誉监测：发现 WARP 出口 IP 被 Google 当成「异常流量」，或者被当成
+//! 中国大陆的 IP 时，通知 supervisor 换 IP。
 //!
 //! # 为什么需要主动探测
 //!
@@ -17,7 +17,8 @@
 //! - 跳转到 `/sorry/` → 被标记；
 //! - 状态码 `429` → 被标记；
 //! - `403` / `503` 且正文里出现那句提示语 → 被标记；
-//! - `200`、跳转到别处（同意页、地区域名）→ 干净；
+//! - 跳转到 `google.com.hk` / `google.cn` → 被当成中国大陆 IP（见下一节）；
+//! - `200`、跳转到别处（同意页、其他地区域名）→ 干净；
 //! - 其余（连不上、TLS 失败、超时、5xx）→ **无法判断**，不当作被标记。
 //!
 //! 不能只在正文里找 `/sorry/` 之类的片段：正常的结果页脚本里也会出现这些
@@ -25,6 +26,24 @@
 //! 抖动，或者隧道短暂不通，都会白白消耗一个新账户。
 //!
 //! IPv4 和 IPv6 出口是两个不同的地址，会被分别标记，所以两个地址族各探一次。
+//!
+//! # 被当成中国大陆 IP（俗称「送中」）
+//!
+//! Google 自己的 IP 定位库有时会把一个海外 IP 归到中国大陆。此时搜索不弹人机
+//! 验证，但 `www.google.com` 的请求会被 `302` 到
+//! `https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes&q=...`，
+//! Gemini、YouTube Premium 等按地区开放的服务也随之不可用。这个跳转发生在不带
+//! Cookie、不跟随跳转的第一跳上，正好是本模块探测请求的形态，所以不需要额外的
+//! 请求：看同一个响应的 `Location` 即可。
+//!
+//! 判定为「中国大陆」的依据是跳转目标的**主机名**是 `google.com.hk` /
+//! `google.cn`（或其子域名），或者跳转地址里带有 `pref=hkredirect`。其他国家的
+//! 地区域名（`google.de` 之类）不算。
+//!
+//! 换 IP 对这种情况不一定有用：Cloudflare 让 WARP 出口 IP 的地理位置跟随本机
+//! 的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都还是同一类
+//! 地址。所以 supervisor 对「因地区换 IP」另有止损（见
+//! `supervisor::RegionGuard`）。
 
 use crate::config::ReputationConfig;
 use crate::dns::Resolver;
@@ -42,10 +61,13 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 use wireguard_netstack::TcpConnection as NetstackTcpConnection;
 
-/// 探测结果计数，带 `result` 标签：`clean` / `flagged` / `inconclusive`。
+/// 探测结果计数，带 `result` 标签：`clean` / `flagged` / `cn_region` /
+/// `inconclusive`。
 pub const M_REPUTATION_CHECK: &str = "warp_rust_reputation_check_total";
 /// 当前出口 IP 是否被标记（1 = 被标记）。
 pub const M_REPUTATION_FLAGGED: &str = "warp_rust_reputation_flagged";
+/// 当前出口 IP 是否被 Google 当成中国大陆 IP（1 = 是）。
+pub const M_REPUTATION_CN_REGION: &str = "warp_rust_reputation_cn_region";
 
 /// 读响应时最多保留这么多字节。拦截页只有几 KB；正常结果页可能有几百 KB，
 /// 但判定只需要状态行、响应头和正文开头。
@@ -53,6 +75,15 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Google 拦截页正文里的提示语（取其中最稳定的一段）。
 const BLOCK_PHRASE: &str = "detected unusual traffic";
+
+/// Google 把中国大陆访问者引去的域名。
+const CHINA_REDIRECT_DOMAINS: [&str; 2] = ["google.com.hk", "google.cn"];
+
+/// 「大陆 → 香港」跳转地址里的标记参数。
+const CHINA_REDIRECT_MARKER: &str = "pref=hkredirect";
+
+/// 写进日志的跳转地址最多保留这么多字符（完整地址带一长串签名参数）。
+const MAX_LOGGED_LOCATION_CHARS: usize = 120;
 
 /// 监测任务启动后先等这么久再做第一次探测，让隧道和 DNS 先稳定下来。
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
@@ -80,8 +111,45 @@ pub enum Verdict {
     Clean,
     /// 被 Google 标记；附带依据。
     Flagged(String),
+    /// 没被拦截，但 Google 把这个出口当成中国大陆的 IP；附带依据。
+    ChinaRegion(String),
     /// 没能得到结论；附带原因。
     Inconclusive(String),
+}
+
+/// 出口 IP 需要更换的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitProblem {
+    /// 被 Google 当成异常流量（要求人机验证）。
+    Flagged,
+    /// 被 Google 当成中国大陆的 IP。
+    ChinaRegion,
+}
+
+impl ExitProblem {
+    /// 第一次发现、还没到确认次数时的日志。
+    fn sighted(self) -> &'static str {
+        match self {
+            Self::Flagged => "Google 拦截了当前出口 IP，稍后复核",
+            Self::ChinaRegion => "Google 把当前出口 IP 当成中国大陆 IP，稍后复核",
+        }
+    }
+
+    /// 确认之后上报 supervisor 时的日志。
+    fn confirmed(self) -> &'static str {
+        match self {
+            Self::Flagged => "Google 判定当前出口 IP 为异常流量，申请更换出口 IP",
+            Self::ChinaRegion => "Google 把当前出口 IP 当成中国大陆 IP，申请更换出口 IP",
+        }
+    }
+
+    /// 上报之后问题依旧时的日志。
+    fn persisting(self) -> &'static str {
+        match self {
+            Self::Flagged => "当前出口 IP 仍被 Google 判为异常流量",
+            Self::ChinaRegion => "当前出口 IP 仍被 Google 当成中国大陆 IP",
+        }
+    }
 }
 
 /// 解析后的探测 URL。
@@ -159,8 +227,13 @@ pub fn classify(response: &HttpResponse) -> Verdict {
     if (300..400).contains(&status) {
         return if location.contains("/sorry/") {
             Verdict::Flagged(format!("HTTP {status} 跳转到人机验证页 {location}"))
+        } else if is_china_redirect(location) {
+            Verdict::ChinaRegion(format!(
+                "HTTP {status} 跳转到 {}",
+                shorten(location, MAX_LOGGED_LOCATION_CHARS)
+            ))
         } else {
-            // 同意页（consent.google.com）、地区域名跳转等都不是拦截。
+            // 同意页（consent.google.com）、其他国家的地区域名跳转都不是问题。
             Verdict::Clean
         };
     }
@@ -177,20 +250,71 @@ pub fn classify(response: &HttpResponse) -> Verdict {
     }
 }
 
-/// 汇总多次探测：任何一次被标记即被标记；否则只要有一次通过就算干净。
+/// 按配置归类：关掉地区检测时，「被当成中国大陆 IP」的跳转和其他地区域名跳转
+/// 一样不算问题。
+fn classify_for(response: &HttpResponse, cfg: &ReputationConfig) -> Verdict {
+    match classify(response) {
+        Verdict::ChinaRegion(_) if !cfg.detect_cn_region => Verdict::Clean,
+        verdict => verdict,
+    }
+}
+
+/// 取跳转地址里的主机名（不含端口）。入参须已转成小写；相对地址没有主机名。
+fn location_host(location: &str) -> Option<&str> {
+    let rest = location
+        .strip_prefix("https://")
+        .or_else(|| location.strip_prefix("http://"))
+        .or_else(|| location.strip_prefix("//"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// 这个跳转是不是 Google 把访问者当成中国大陆用户时的那一跳。
+fn is_china_redirect(location: &str) -> bool {
+    let location = location.trim().to_ascii_lowercase();
+    if location.contains(CHINA_REDIRECT_MARKER) {
+        return true;
+    }
+    location_host(&location).is_some_and(|host| {
+        CHINA_REDIRECT_DOMAINS.iter().any(|domain| {
+            // 必须是这个域名本身或它的子域名：`notgoogle.cn` 不算。
+            host.strip_suffix(domain)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+    })
+}
+
+/// 截短过长的文本，供日志使用。
+fn shorten(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// 汇总多次探测：任何一次被标记即被标记；其次，任何一次被当成中国大陆 IP 即
+/// 算中国大陆 IP；否则只要有一次通过就算干净。
 pub fn combine(verdicts: Vec<(String, Verdict)>) -> Verdict {
     let mut flagged = Vec::new();
+    let mut china = Vec::new();
     let mut inconclusive = Vec::new();
     let mut clean = 0usize;
     for (probe, verdict) in verdicts {
         match verdict {
             Verdict::Clean => clean += 1,
             Verdict::Flagged(reason) => flagged.push(format!("{probe}: {reason}")),
+            Verdict::ChinaRegion(reason) => china.push(format!("{probe}: {reason}")),
             Verdict::Inconclusive(reason) => inconclusive.push(format!("{probe}: {reason}")),
         }
     }
     if !flagged.is_empty() {
         Verdict::Flagged(flagged.join("; "))
+    } else if !china.is_empty() {
+        Verdict::ChinaRegion(china.join("; "))
     } else if clean > 0 {
         Verdict::Clean
     } else if inconclusive.is_empty() {
@@ -438,7 +562,7 @@ pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationCo
                         location = response.location.as_deref().unwrap_or(""),
                         "reputation probe response"
                     );
-                    classify(&response)
+                    classify_for(&response, cfg)
                 }
                 Err(e) => Verdict::Inconclusive(e),
             };
@@ -518,15 +642,17 @@ fn record(verdict: &Verdict) {
     let result = match verdict {
         Verdict::Clean => "clean",
         Verdict::Flagged(_) => "flagged",
+        Verdict::ChinaRegion(_) => "cn_region",
         Verdict::Inconclusive(_) => "inconclusive",
     };
     counter!(M_REPUTATION_CHECK, "result" => result).increment(1);
 }
 
-/// 周期性探测当前出口；连续 `confirm_checks` 次被标记后通知 supervisor 换 IP。
+/// 周期性探测当前出口；连续 `confirm_checks` 次有问题（被标记，或被当成中国大陆
+/// IP）后通知 supervisor 换 IP。
 ///
 /// 这个任务只负责「发现」。要不要换、多久能换一次由 supervisor 决定——那里有
-/// 冷却与每小时上限，这里不必关心。
+/// 冷却、每小时上限和地区止损，这里不必关心。
 pub async fn monitor_loop(
     tunnel: Arc<Tunnel>,
     resolver: Arc<Resolver>,
@@ -538,11 +664,15 @@ pub async fn monitor_loop(
     info!(
         interval = ?cfg.check_interval,
         confirm_checks = cfg.confirm_checks,
+        detect_cn_region = cfg.detect_cn_region,
         urls = ?cfg.urls,
         "exit IP reputation monitor started"
     );
     let mut delay = STARTUP_DELAY.min(cfg.check_interval);
     let mut streak = 0u32;
+    // 上一次已经上报给 supervisor 的问题。同一个问题持续存在时只在第一次用 warn
+    // 报告：之后每一轮「要不要换、为什么没换」由 supervisor 的日志说明。
+    let mut reported: Option<ExitProblem> = None;
     loop {
         tokio::select! {
             biased;
@@ -566,43 +696,61 @@ pub async fn monitor_loop(
         let observed_at = std::time::Instant::now();
         let verdict = check(&dialer, &resolver, &cfg).await;
         record(&verdict);
-        match verdict {
+        let (problem, reason) = match verdict {
             Verdict::Clean => {
-                if streak > 0 {
-                    info!("exit IP no longer flagged by Google");
+                if streak > 0 || reported.is_some() {
+                    info!("exit IP passes the Google check again");
                 }
                 streak = 0;
+                reported = None;
                 gauge!(M_REPUTATION_FLAGGED).set(0.0);
+                gauge!(M_REPUTATION_CN_REGION).set(0.0);
+                continue;
             }
             Verdict::Inconclusive(reason) => {
                 debug!(reason, "exit IP reputation check inconclusive");
+                continue;
             }
-            Verdict::Flagged(reason) => {
-                streak += 1;
-                gauge!(M_REPUTATION_FLAGGED).set(1.0);
-                if streak < cfg.confirm_checks {
-                    info!(
-                        reason,
-                        streak,
-                        confirm_checks = cfg.confirm_checks,
-                        "Google 拦截了当前出口 IP，稍后复核"
-                    );
-                    delay = cfg.recheck_delay;
-                    continue;
-                }
-                warn!(reason, "Google 判定当前出口 IP 为异常流量，申请更换出口 IP");
-                streak = 0;
-                if tx
-                    .send(SupervisorEvent::ExitIpFlagged {
-                        reason,
-                        observed_at,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            Verdict::Flagged(reason) => (ExitProblem::Flagged, reason),
+            Verdict::ChinaRegion(reason) => (ExitProblem::ChinaRegion, reason),
+        };
+        match problem {
+            // 被拦截时请求到不了搜索那一步，地区是否正常这一轮看不出来，保持原值。
+            ExitProblem::Flagged => gauge!(M_REPUTATION_FLAGGED).set(1.0),
+            ExitProblem::ChinaRegion => {
+                gauge!(M_REPUTATION_FLAGGED).set(0.0);
+                gauge!(M_REPUTATION_CN_REGION).set(1.0);
             }
+        }
+        streak += 1;
+        if streak < cfg.confirm_checks {
+            info!(
+                reason,
+                streak,
+                confirm_checks = cfg.confirm_checks,
+                "{}",
+                problem.sighted()
+            );
+            delay = cfg.recheck_delay;
+            continue;
+        }
+        if reported == Some(problem) {
+            debug!(reason, "{}", problem.persisting());
+        } else {
+            warn!(reason, "{}", problem.confirmed());
+        }
+        reported = Some(problem);
+        streak = 0;
+        if tx
+            .send(SupervisorEvent::ExitIpFlagged {
+                problem,
+                reason,
+                observed_at,
+            })
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -698,6 +846,124 @@ mod tests {
         );
     }
 
+    /// Google 把出口当成中国大陆 IP 时的那一跳（俗称「送中」）。
+    const HK_REDIRECT: &str =
+        "https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes\
+        &q=https://www.google.com.hk/search?q%3Dweather%26hl%3Den&ust=1765296000000000\
+        &usg=AOvVaw0-example";
+
+    #[test]
+    fn redirect_to_hong_kong_or_cn_domain_is_china_region() {
+        for location in [
+            HK_REDIRECT,
+            // 不带标记参数：只看主机名也够。
+            "https://www.google.com.hk/search?q=weather&hl=en",
+            "https://google.com.hk",
+            "https://www.google.com.hk:443/",
+            "http://www.google.cn/",
+            "https://google.cn/search?q=x",
+            "//www.google.com.hk/webhp",
+            "HTTPS://WWW.GOOGLE.COM.HK/",
+            // 标记参数出现在别的主机名上也算。
+            "https://www.google.com/url?sa=p&pref=hkredirect&pval=yes&q=x",
+        ] {
+            for status in [301, 302, 307] {
+                let verdict = classify(&response(status, Some(location), ""));
+                assert!(
+                    matches!(verdict, Verdict::ChinaRegion(_)),
+                    "HTTP {status} -> {location:?} should be China region, got {verdict:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_redirects_are_not_china_region() {
+        for location in [
+            // 其他国家 / 地区的域名。
+            "https://www.google.de/search?q=x",
+            "https://www.google.co.jp/",
+            "https://www.google.com.tw/search?q=x",
+            "https://www.google.com.sg/",
+            "https://consent.google.com/ml?continue=https://www.google.com/search",
+            // 只是长得像。
+            "https://notgoogle.cn/",
+            "https://www.google.cn.example.com/",
+            "https://google.com.hk.example.net/search",
+            // 域名出现在路径或查询串里，主机名并不是它。
+            "https://www.google.com/search?q=google.com.hk",
+            "https://www.google.com/url?q=https://www.google.cn/",
+            // 相对跳转没有主机名。
+            "/search?q=google.cn&gws_rd=ssl",
+            "",
+        ] {
+            assert_eq!(
+                classify(&response(302, Some(location), "")),
+                Verdict::Clean,
+                "{location:?}"
+            );
+        }
+        // 没有 Location 头的 3xx。
+        assert_eq!(classify(&response(302, None, "")), Verdict::Clean);
+    }
+
+    #[test]
+    fn captcha_takes_precedence_over_china_region() {
+        // 人机验证页挂在地区域名下时，先按被标记处理。
+        let verdict = classify(&response(
+            302,
+            Some("https://www.google.com.hk/sorry/index?continue=https://www.google.com.hk/"),
+            "",
+        ));
+        assert!(matches!(verdict, Verdict::Flagged(_)), "{verdict:?}");
+    }
+
+    #[test]
+    fn china_region_reason_is_shortened_for_logs() {
+        let Verdict::ChinaRegion(reason) = classify(&response(302, Some(HK_REDIRECT), "")) else {
+            panic!("expected a China region verdict");
+        };
+        assert!(reason.starts_with("HTTP 302 跳转到 https://www.google.com.hk/url?"));
+        assert!(reason.ends_with('…'), "{reason}");
+        assert!(!reason.contains("usg="), "签名参数不该进日志：{reason}");
+
+        assert_eq!(shorten("短文本", 120), "短文本");
+        assert_eq!(shorten("abcdef", 6), "abcdef");
+        assert_eq!(shorten("abcdefg", 6), "abcdef…");
+        // 按字符而不是字节截断，多字节字符不会被切开。
+        assert_eq!(shorten("中国大陆出口", 4), "中国大陆…");
+    }
+
+    #[test]
+    fn china_region_detection_can_be_switched_off() {
+        let redirect = response(302, Some(HK_REDIRECT), "");
+        let mut cfg = ReputationConfig::default();
+        assert!(cfg.detect_cn_region, "默认开启");
+        assert!(matches!(
+            classify_for(&redirect, &cfg),
+            Verdict::ChinaRegion(_)
+        ));
+
+        cfg.detect_cn_region = false;
+        assert_eq!(classify_for(&redirect, &cfg), Verdict::Clean);
+        // 关掉地区检测不影响人机验证的判定。
+        assert!(matches!(
+            classify_for(&response(429, None, ""), &cfg),
+            Verdict::Flagged(_)
+        ));
+        assert!(matches!(
+            classify_for(
+                &response(
+                    302,
+                    Some("https://www.google.com/sorry/index?continue=x"),
+                    ""
+                ),
+                &cfg
+            ),
+            Verdict::Flagged(_)
+        ));
+    }
+
     #[test]
     fn ambiguous_responses_do_not_trigger_rotation() {
         for status in [403, 500, 502, 503] {
@@ -735,6 +1001,37 @@ mod tests {
             Verdict::Inconclusive(_)
         ));
         assert!(matches!(combine(Vec::new()), Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn combine_ranks_china_region_between_flagged_and_clean() {
+        let flagged = || Verdict::Flagged("429".into());
+        let china = || Verdict::ChinaRegion("HTTP 302 跳转到 google.com.hk".into());
+        let unknown = || Verdict::Inconclusive("timeout".into());
+        // v4 正常但 v6 被当成中国大陆 IP（WARP 的 v6 出口更常见）：整体算中国大陆。
+        assert!(matches!(
+            combine(vec![
+                ("google (IPv4)".into(), Verdict::Clean),
+                ("google (IPv6)".into(), china()),
+            ]),
+            Verdict::ChinaRegion(reason) if reason.contains("IPv6") && !reason.contains("IPv4")
+        ));
+        // 一个地址族探不通：另一个的结论照样成立。
+        assert!(matches!(
+            combine(vec![
+                ("google (IPv4)".into(), china()),
+                ("google (IPv6)".into(), unknown()),
+            ]),
+            Verdict::ChinaRegion(_)
+        ));
+        // 同时有人机验证：先处理人机验证。
+        assert!(matches!(
+            combine(vec![
+                ("google (IPv4)".into(), china()),
+                ("google (IPv6)".into(), flagged()),
+            ]),
+            Verdict::Flagged(reason) if reason.contains("IPv6")
+        ));
     }
 
     #[test]
@@ -816,6 +1113,19 @@ mod tests {
         assert!(request.contains("\r\nUser-Agent: test-agent\r\n"));
         assert!(request.contains("\r\nAccept-Encoding: identity\r\n"));
         assert!(request.contains("\r\nConnection: close\r\n"));
+    }
+
+    #[tokio::test]
+    async fn http_client_reports_the_hong_kong_redirect() {
+        let (result, _) = exchange(
+            b"HTTP/1.1 302 Found\r\n\
+              Location: https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes&q=https://www.google.com.hk/search?q%3Dweather\r\n\
+              Content-Type: text/html; charset=UTF-8\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let response = result.unwrap();
+        assert_eq!(response.status, 302);
+        assert!(matches!(classify(&response), Verdict::ChinaRegion(_)));
     }
 
     #[tokio::test]

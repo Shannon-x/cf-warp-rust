@@ -23,7 +23,7 @@ use crate::health::{self, ProbeContext};
 use crate::metrics::{
     M_REPUTATION_ROTATION, M_REREGISTER, M_ROTATE, M_TUNNEL_REBUILD, M_TUNNEL_RECONNECT_IN_PLACE,
 };
-use crate::reputation::{self, Verdict};
+use crate::reputation::{self, ExitProblem, Verdict};
 use crate::tunnel::{same_identity, InPlaceOutcome, ReplaceReason, Tunnel};
 use crate::warp::account::AccountFile;
 use crate::warp::identity_pool::IdentityPool;
@@ -49,8 +49,9 @@ pub enum SupervisorEvent {
         observed_at: Instant,
     },
     RefreshTimerFired,
-    /// 信誉监测确认当前出口 IP 被 Google 标记。
+    /// 信誉监测确认当前出口 IP 有问题：被 Google 标记，或被当成中国大陆 IP。
     ExitIpFlagged {
+        problem: ExitProblem,
         reason: String,
         observed_at: Instant,
     },
@@ -137,6 +138,88 @@ impl RotationGovernor {
     }
 }
 
+/// 「因为出口被当成中国大陆 IP 而换 IP」的止损器。
+///
+/// 被 Google 标记为异常流量是单个出口 IP 的事，换一个账户多半就好。地区则不同：
+/// Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到
+/// 中国大陆时，换多少个账户拿到的都还是同一类地址。所以连续 `give_up_after` 轮
+/// 都换不到「非中国大陆」的出口后就暂停一段时间；暂停期满只给一轮机会，仍然
+/// 换不到就接着暂停。
+#[derive(Debug, Default)]
+pub struct RegionGuard {
+    failed_rounds: u32,
+    paused_until: Option<Instant>,
+}
+
+impl RegionGuard {
+    /// 还在暂停期内时返回剩余时间。
+    pub fn paused(&mut self, now: Instant) -> Option<Duration> {
+        match self.paused_until {
+            Some(until) if now < until => Some(until - now),
+            Some(_) => {
+                self.paused_until = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// 记录一轮「候选出口仍然是中国大陆 IP」的失败。返回 `true` 表示就此进入暂停。
+    pub fn record_failure(&mut self, now: Instant, give_up_after: u32, pause: Duration) -> bool {
+        self.failed_rounds = self.failed_rounds.saturating_add(1);
+        if self.failed_rounds < give_up_after {
+            return false;
+        }
+        // 暂停期满后再失败一轮就重新暂停，而不是从头再数 `give_up_after` 轮。
+        self.failed_rounds = give_up_after.saturating_sub(1);
+        self.paused_until = Some(now + pause);
+        true
+    }
+
+    /// 换到了一个地区正常的出口。
+    pub fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 按一轮换 IP 的结果更新止损状态。返回 `true` 表示就此进入暂停。
+    ///
+    /// `tolerated`：这一轮是否放宽了标准、接受被当成中国大陆 IP 的候选（暂停期内
+    /// 因人机验证换 IP 时如此）。放宽标准换来的出口说明不了地区是否正常。
+    fn observe(
+        &mut self,
+        round: RotationRound,
+        tolerated: bool,
+        now: Instant,
+        give_up_after: u32,
+        pause: Duration,
+    ) -> bool {
+        if round.switched {
+            if !tolerated {
+                self.record_success();
+            }
+            return false;
+        }
+        // 只有「新账户拿到的出口仍然是中国大陆 IP」才算地区止损的一轮；候选隧道
+        // 建不起来、候选被判为异常流量之类的失败说明不了地区问题。
+        //
+        // 这一轮是因为什么而换的并不重要：当前出口被人机验证拦着、而新账户拿到
+        // 的全是中国大陆 IP 时，同样要靠止损放宽标准，否则人机验证永远换不掉。
+        if round.cn_region_rejects > 0 {
+            return self.record_failure(now, give_up_after, pause);
+        }
+        false
+    }
+}
+
+/// 一轮换 IP 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RotationRound {
+    /// 是否已切换到新出口。
+    switched: bool,
+    /// 本轮有多少个候选出口因为被当成中国大陆 IP 而被丢弃。
+    cn_region_rejects: u32,
+}
+
 pub struct Supervisor {
     cfg: Config,
     account: Arc<AccountManager>,
@@ -161,6 +244,7 @@ pub struct Supervisor {
     /// 恢复动作结束后叫醒健康探针立刻复查，而不是等下一个探测周期。
     reprobe: Arc<Notify>,
     rotation: Mutex<RotationGovernor>,
+    cn_region: Mutex<RegionGuard>,
 }
 
 impl Supervisor {
@@ -190,6 +274,7 @@ impl Supervisor {
             egress: Arc::new(EgressStats::new()),
             reprobe: Arc::new(Notify::new()),
             rotation: Mutex::new(RotationGovernor::default()),
+            cn_region: Mutex::new(RegionGuard::default()),
         })
     }
 
@@ -326,6 +411,7 @@ impl Supervisor {
                 }
             }
             SupervisorEvent::ExitIpFlagged {
+                problem,
                 reason,
                 observed_at,
             } => {
@@ -337,7 +423,7 @@ impl Supervisor {
                     debug!(reason, "tunnel unhealthy; postponing exit IP rotation");
                     return Ok(());
                 }
-                self.handle_flagged_exit(reason).await;
+                self.handle_flagged_exit(problem, reason).await;
             }
         }
         Ok(())
@@ -523,52 +609,109 @@ impl Supervisor {
 
     // ─── 出口 IP 被标记 → 换 IP ────────────────────────────────────────────
 
-    async fn handle_flagged_exit(&self, reason: String) {
+    async fn handle_flagged_exit(&self, problem: ExitProblem, reason: String) {
         let r = &self.cfg.reputation;
+        let now = Instant::now();
+        // 地区止损处于暂停期：因地区的换 IP 整轮跳过；因人机验证的换 IP 照常进行，
+        // 但不再因为候选出口是中国大陆 IP 而丢弃它（否则永远换不成）。
+        let cn_region_paused = self.cn_region.lock().await.paused(now);
+        if problem == ExitProblem::ChinaRegion {
+            if let Some(remaining) = cn_region_paused {
+                counter!(M_REPUTATION_ROTATION, "result" => "cn_region_paused").increment(1);
+                debug!(
+                    reason,
+                    resume_in_secs = remaining.as_secs(),
+                    "出口 IP 仍被 Google 当成中国大陆 IP；因地区换 IP 处于暂停期"
+                );
+                return;
+            }
+        }
         if let Err(wait) = self
             .rotation
             .lock()
             .await
-            .admit(Instant::now(), r.max_rotations_per_hour)
+            .admit(now, r.max_rotations_per_hour)
         {
             counter!(M_REPUTATION_ROTATION, "result" => "throttled").increment(1);
-            warn!(
-                reason,
-                retry_in_secs = wait.as_secs(),
-                "出口 IP 仍被 Google 标记，但换 IP 处于冷却中"
-            );
+            match problem {
+                ExitProblem::Flagged => warn!(
+                    reason,
+                    retry_in_secs = wait.as_secs(),
+                    "出口 IP 仍被 Google 标记，但换 IP 处于冷却中"
+                ),
+                ExitProblem::ChinaRegion => warn!(
+                    reason,
+                    retry_in_secs = wait.as_secs(),
+                    "出口 IP 仍被 Google 当成中国大陆 IP，但换 IP 处于冷却中"
+                ),
+            }
             return;
         }
 
-        info!(reason, "出口 IP 被 Google 标记，开始更换出口 IP");
-        let outcome = self.rotate_exit_ip().await;
-        let switched = matches!(outcome, Ok(true));
+        match problem {
+            ExitProblem::Flagged => info!(reason, "出口 IP 被 Google 标记，开始更换出口 IP"),
+            ExitProblem::ChinaRegion => {
+                info!(reason, "出口 IP 被 Google 当成中国大陆 IP，开始更换出口 IP")
+            }
+        }
+        let tolerate_cn_region = cn_region_paused.is_some();
+        let outcome = self.rotate_exit_ip(tolerate_cn_region).await;
+        let switched = matches!(outcome, Ok(round) if round.switched);
+        let finished = Instant::now();
         self.rotation
             .lock()
             .await
-            .record(Instant::now(), switched, r.rotation_cooldown);
-        match outcome {
-            Ok(true) => {
-                counter!(M_REPUTATION_ROTATION, "result" => "switched").increment(1);
-            }
-            Ok(false) => {
-                counter!(M_REPUTATION_ROTATION, "result" => "exhausted").increment(1);
-                warn!(
-                    candidates = r.max_candidates_per_rotation,
-                    "本轮没有找到未被 Google 标记的出口 IP；当前隧道保持不变，冷却后再试"
-                );
-            }
+            .record(finished, switched, r.rotation_cooldown);
+        let round = match outcome {
+            Ok(round) => round,
             Err(e) => {
                 counter!(M_REPUTATION_ROTATION, "result" => "error").increment(1);
                 warn!(error = %e, "更换出口 IP 失败；当前隧道保持不变，冷却后再试");
+                return;
             }
+        };
+        if round.switched {
+            counter!(M_REPUTATION_ROTATION, "result" => "switched").increment(1);
+        } else {
+            counter!(M_REPUTATION_ROTATION, "result" => "exhausted").increment(1);
+            warn!(
+                candidates = r.max_candidates_per_rotation,
+                cn_region_rejects = round.cn_region_rejects,
+                "本轮没有找到通过 Google 检测的出口 IP；当前隧道保持不变，冷却后再试"
+            );
+        }
+        let gave_up = self.cn_region.lock().await.observe(
+            round,
+            tolerate_cn_region,
+            finished,
+            r.cn_region_give_up_after,
+            r.cn_region_pause,
+        );
+        if gave_up {
+            counter!(M_REPUTATION_ROTATION, "result" => "cn_region_gave_up").increment(1);
+            warn!(
+                rounds = r.cn_region_give_up_after,
+                pause = ?r.cn_region_pause,
+                "连续多轮换到的出口仍被 Google 当成中国大陆 IP，暂停因地区换 IP。\
+                 Cloudflare 让 WARP 出口 IP 的位置跟随本机的真实位置：本机 IP 自己被归到\
+                 中国大陆时，换账户没有用。暂停期间检测照常进行；人机验证触发的换 IP \
+                 照常进行，并且不再要求新出口的地区正常。不需要这项检测可设 \
+                 [reputation] detect_cn_region = false"
+            );
         }
     }
 
-    /// 找一个出口 IP 没被标记的账户并切过去。`Ok(true)` = 已切换，
-    /// `Ok(false)` = 试完了候选都不行。整个过程中当前隧道照常服务。
-    async fn rotate_exit_ip(&self) -> Result<bool> {
+    /// 找一个出口 IP 通过 Google 检测的账户并切过去；`switched = false` 表示试完了
+    /// 候选都不行。整个过程中当前隧道照常服务。
+    ///
+    /// `tolerate_cn_region`：候选出口被当成中国大陆 IP 时是否仍然接受（地区止损
+    /// 处于暂停期时为 `true`）。
+    async fn rotate_exit_ip(&self, tolerate_cn_region: bool) -> Result<RotationRound> {
         let r = &self.cfg.reputation;
+        let mut round = RotationRound {
+            switched: false,
+            cn_region_rejects: 0,
+        };
         let old_creds = self.creds.lock().await.clone();
         let old_exit = match self.tunnel.probe_dialer() {
             Ok(dialer) => reputation::exit_info(&dialer, &self.resolver, r.timeout).await,
@@ -597,7 +740,7 @@ impl Supervisor {
                 }
             } else if old_creds.is_teams {
                 warn!("当前是 Teams 账户，无法自动注册新身份；身份池也没有可用的候选");
-                return Ok(false);
+                return Ok(round);
             } else {
                 if registered_before {
                     tokio::time::sleep(REGISTER_SPACING).await;
@@ -620,7 +763,15 @@ impl Supervisor {
             let verdict = reputation::check(&dialer, &self.resolver, r).await;
             let new_exit = reputation::exit_info(&dialer, &self.resolver, r.timeout).await;
 
-            if verdict != Verdict::Clean {
+            let acceptable = match &verdict {
+                Verdict::Clean => true,
+                Verdict::ChinaRegion(_) => tolerate_cn_region,
+                Verdict::Flagged(_) | Verdict::Inconclusive(_) => false,
+            };
+            if !acceptable {
+                if matches!(verdict, Verdict::ChinaRegion(_)) {
+                    round.cn_region_rejects += 1;
+                }
                 info!(
                     attempt,
                     exit = %new_exit,
@@ -652,9 +803,10 @@ impl Supervisor {
             );
             self.schedule_old_account_cleanup(old_creds).await;
             self.finish_recovery().await;
-            return Ok(true);
+            round.switched = true;
+            return Ok(round);
         }
-        Ok(false)
+        Ok(round)
     }
 
     /// 丢弃一个没被采用的候选账户；现场注册的顺手向 Cloudflare 注销掉。
@@ -784,6 +936,91 @@ mod tests {
             Err(COOLDOWN),
             "成功之后退避应当从头算起"
         );
+    }
+
+    /// 连续 N 轮换不到非中国大陆出口就暂停；暂停期满只给一轮机会。
+    #[test]
+    fn region_guard_pauses_after_repeated_failures() {
+        const PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
+        let mut guard = RegionGuard::default();
+        let t0 = Instant::now();
+        assert_eq!(guard.paused(t0), None);
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        assert_eq!(guard.paused(t0), None, "前两轮失败还不该暂停");
+        assert!(guard.record_failure(t0, 3, PAUSE), "第三轮失败后进入暂停");
+        assert_eq!(
+            guard.paused(t0 + Duration::from_secs(60 * 60)),
+            Some(Duration::from_secs(11 * 60 * 60))
+        );
+
+        // 暂停期满：放行一轮；这一轮再失败就立刻重新暂停。
+        let resumed = t0 + PAUSE;
+        assert_eq!(guard.paused(resumed), None);
+        assert!(guard.record_failure(resumed, 3, PAUSE));
+        assert_eq!(guard.paused(resumed), Some(PAUSE));
+    }
+
+    #[test]
+    fn region_guard_resets_after_a_successful_rotation() {
+        const PAUSE: Duration = Duration::from_secs(60 * 60);
+        let mut guard = RegionGuard::default();
+        let t0 = Instant::now();
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        guard.record_success();
+        // 成功之后从头数起：再失败两轮仍不暂停。
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        assert!(!guard.record_failure(t0, 3, PAUSE));
+        assert_eq!(guard.paused(t0), None);
+        assert!(guard.record_failure(t0, 3, PAUSE));
+
+        // `give_up_after = 1`：第一轮失败就暂停。
+        let mut strict = RegionGuard::default();
+        assert!(strict.record_failure(t0, 1, PAUSE));
+        assert_eq!(strict.paused(t0), Some(PAUSE));
+    }
+
+    /// 哪些轮次计入地区止损：只看「有没有候选仍被当成中国大陆 IP」。
+    #[test]
+    fn region_guard_only_counts_rounds_that_say_something_about_the_region() {
+        const PAUSE: Duration = Duration::from_secs(60 * 60);
+        let now = Instant::now();
+        let failed = |cn_region_rejects| RotationRound {
+            switched: false,
+            cn_region_rejects,
+        };
+        let switched = RotationRound {
+            switched: true,
+            cn_region_rejects: 1,
+        };
+        let observe = |guard: &mut RegionGuard, round, tolerated| {
+            guard.observe(round, tolerated, now, 2, PAUSE)
+        };
+
+        // 候选隧道都没建起来、或者候选是被人机验证拦下的（没有任何候选被地区
+        // 检测拒绝）：不计数。
+        let mut guard = RegionGuard::default();
+        for _ in 0..5 {
+            assert!(!observe(&mut guard, failed(0), false));
+        }
+        assert_eq!(guard.paused(now), None);
+
+        // 候选仍是中国大陆 IP：第二轮进入暂停。
+        assert!(!observe(&mut guard, failed(4), false));
+        assert!(observe(&mut guard, failed(1), false));
+        assert_eq!(guard.paused(now), Some(PAUSE));
+
+        // 暂停期内放宽标准换来的出口不清除止损状态。
+        assert!(!observe(&mut guard, switched, true));
+        assert_eq!(guard.paused(now), Some(PAUSE));
+
+        // 按完整标准换成功：从头数起。
+        let mut guard = RegionGuard::default();
+        assert!(!observe(&mut guard, failed(4), false));
+        assert!(!observe(&mut guard, switched, false));
+        assert!(!observe(&mut guard, failed(4), false));
+        assert_eq!(guard.paused(now), None);
     }
 
     #[test]

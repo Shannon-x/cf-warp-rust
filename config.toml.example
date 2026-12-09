@@ -71,6 +71,14 @@ max_rotations_per_hour = 4         # 每小时最多几轮
 # 换 IP 成功后注销旧账户（旧隧道排空之后执行）。身份池里的账户永不注销。
 # 使用 WARP+ license 时请保持 true：一个 license 最多绑定 5 台设备。
 delete_replaced_account = true
+# v0.5.1：出口 IP 被 Google 当成中国大陆 IP 时（www.google.com 被引到
+# google.com.hk，俗称「送中」）同样换 IP，新出口确认地区正常才切换。
+detect_cn_region = true
+# 连续几轮都换不到地区正常的出口就暂停因地区换 IP，cn_region_pause 之后再试一轮。
+# Cloudflare 让 WARP 出口 IP 的位置跟随本机的真实位置：本机 IP 自己被归到中国大陆
+# 时换多少个账户都没用，这个上限防止白白注册账户。
+cn_region_give_up_after = 3
+cn_region_pause = "12h"
 
 [recovery]
 # 自愈阶梯：连续失败几次触发对应级别的恢复动作

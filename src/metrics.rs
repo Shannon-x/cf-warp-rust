@@ -86,8 +86,9 @@ pub const M_PROBE_OVERRIDDEN_BY_TRAFFIC: &str = "warp_rust_probe_overridden_by_t
 pub const M_EGRESS_CANARY_OVERRIDE: &str = "warp_rust_egress_canary_override_total";
 /// 原地重连（保留 netstack 与现有连接，只换 UDP socket + WireGuard 会话）的次数。
 pub const M_TUNNEL_RECONNECT_IN_PLACE: &str = "warp_rust_tunnel_reconnect_in_place_total";
-/// 因出口 IP 被 Google 标记而发起的换 IP 轮次，带 `result` 标签：
-/// `switched` / `exhausted` / `throttled` / `error`。
+/// 因出口 IP 被 Google 标记或被当成中国大陆 IP 而发起的换 IP 轮次，带 `result`
+/// 标签：`switched` / `exhausted` / `throttled` / `error`，以及地区止损的
+/// `cn_region_gave_up`（进入暂停）/ `cn_region_paused`（暂停期内跳过）。
 pub const M_REPUTATION_ROTATION: &str = "warp_rust_reputation_rotation_total";
 pub const M_DIAL_ATTEMPT: &str = "warp_rust_dial_attempt_total";
 pub const M_DIAL_FAILURE: &str = "warp_rust_dial_failure_total";
