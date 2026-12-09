@@ -6,7 +6,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 ///
 /// Returns `(private_key, public_key)` as 32-byte arrays.
 pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
-    let private = StaticSecret::random_from_rng(rand_core::OsRng);
+    // 私钥直接取自操作系统的随机数源。
+    let private = StaticSecret::random();
     let public = PublicKey::from(&private);
     (private.to_bytes(), public.to_bytes())
 }

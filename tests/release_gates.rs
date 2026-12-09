@@ -187,6 +187,8 @@ fn shared_verification_covers_main_vendored_and_shell_surfaces() {
         // overflow-checks，而本项目大量处理分片偏移与长度算术。
         "cargo test --all-targets --locked",
         "--all-features --locked",
+        // 带补丁的 smoltcp：上游单元测试 + 丢包恢复补丁的测试都得跑。
+        "cargo test --manifest-path vendor/smoltcp/Cargo.toml --lib --locked",
         "shellcheck install.sh scripts/*.sh tests/shell/*.sh",
         "for test_script in tests/shell/*.sh; do bash \"$test_script\"; done",
     ] {

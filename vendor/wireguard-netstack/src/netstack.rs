@@ -102,6 +102,15 @@ const MAX_DEVICE_QUEUE_PACKETS: usize = 8192;
 
 /// 已关闭的 TCP socket 最多再停留多久，用来把缓冲里的数据和 FIN 可靠送达。
 const ORPHAN_LINGER: Duration = Duration::from_secs(5);
+
+/// TCP 重传超时（RTO）的下限，取 Linux 的默认值 200ms。
+///
+/// smoltcp 默认按 RFC 6298 把 RTO 钳到不低于 1 秒。上传方向一旦出现重复 ACK
+/// 救不回来的丢包（一串包的尾巴丢了、重传包自己又丢了），连接就要原地停 1 秒
+/// 以上。到 Cloudflare 的往返通常只有几到几十毫秒，1 秒的下限没有意义。设了
+/// 下限之后 RTO = SRTT + max(200ms, 4·RTTVAR)，高延迟、抖动大的链路仍然会得到
+/// 更长的超时。这个选项来自 `vendor/smoltcp` 的补丁。
+const TCP_RTO_FLOOR: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(200);
 /// 每个 shard 同时收尾的孤儿 socket 上限。隧道失联时没有任何 FIN 会被确认，
 /// 不设上限的话孤儿会连同它们的收发缓冲一起堆到 linger 到期。
 const MAX_ORPHANS_PER_SHARD: usize = 256;
@@ -573,6 +582,13 @@ impl Shard {
         let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
         socket.set_ack_delay(None);
+        // 丢包恢复的两个选项都来自 `vendor/smoltcp` 的补丁，取舍和实测数据见
+        // 该目录的 README。
+        socket.set_rto_floor(Some(TCP_RTO_FLOOR));
+        // 本 socket 不启用拥塞控制，对端的 SACK 信息 smoltcp 也不用于重传。
+        // 进入丢包恢复时把未确认的数据整体重发一遍，一个往返就能补上所有的洞；
+        // 只重传第一段的话，随机丢包的链路上每个往返只能补一个洞。
+        socket.set_fast_retransmit_flight(true);
 
         // ---- 锁内：仅做 slab 插入 ----
         let signals = Arc::new(SocketSignals::default());
@@ -1752,7 +1768,7 @@ impl UdpHandle {
             // smoltcp 只写 debug 后静默返回 Ok。
             SocketAddr::V4(_) => smoltcp::config::FRAGMENTATION_BUFFER_SIZE
                 .saturating_sub(IPV4_HEADER_BYTES + UDP_HEADER_BYTES),
-            // smoltcp 0.13 不做 IPv6 出站分片，因此必须限制为一枚内层 IPv6 包。
+            // smoltcp 0.14 不做 IPv6 出站分片，因此必须限制为一枚内层 IPv6 包。
             SocketAddr::V6(_) => mtu.saturating_sub(IPV6_HEADER_BYTES + UDP_HEADER_BYTES),
         }
     }
@@ -2370,6 +2386,24 @@ mod connect_leak_tests {
             .iter()
             .map(|shard| shard.tcp_sockets.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// 上传方向的丢包恢复依赖这两个 socket 选项（来自 `vendor/smoltcp` 的补丁）。
+    /// 少了任何一个，丢包后的上传都会明显变慢：没有 RTO 下限时每次超时至少停
+    /// 1 秒；不整体重发时随机丢包的链路上每个往返只能补一个洞。
+    #[tokio::test]
+    async fn tcp_sockets_are_created_with_the_loss_recovery_options() {
+        let ns = test_netstack().await;
+        let shard = &ns.shards[0];
+        let handle = shard.create_tcp_socket();
+        let inner = shard.inner.lock();
+        let socket = inner.sockets.get::<TcpSocket>(handle);
+        assert_eq!(
+            socket.rto_floor(),
+            Some(smoltcp::time::Duration::from_millis(200))
+        );
+        assert!(socket.fast_retransmit_flight());
+        assert!(!socket.nagle_enabled());
     }
 
     #[tokio::test]

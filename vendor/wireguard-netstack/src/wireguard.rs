@@ -46,8 +46,9 @@
 //! reserved 握手成功率很低甚至完全不通。
 
 use bytes::BytesMut;
+use gotatun::noise::index_table::IndexTable;
 use gotatun::noise::rate_limiter::RateLimiter;
-use gotatun::noise::{Tunn, TunnResult};
+use gotatun::noise::{PresharedKey, Tunn, TunnResult};
 use gotatun::packet::Packet;
 use gotatun::x25519::{PublicKey, StaticSecret};
 use parking_lot::{Mutex, RwLock};
@@ -113,6 +114,8 @@ struct TransportKeys {
     preshared_key: Option<[u8; 32]>,
     keepalive_seconds: Option<u16>,
     reserved: Option<[u8; 3]>,
+    /// 隧道内 MTU：加密前把 IP 包补零到 16 字节整数倍时的上限。
+    mtu: u16,
 }
 
 impl TransportKeys {
@@ -123,6 +126,7 @@ impl TransportKeys {
             preshared_key: config.preshared_key,
             keepalive_seconds: config.keepalive_seconds,
             reserved: config.reserved,
+            mtu: config.mtu.unwrap_or(DEFAULT_MTU as u16),
         }
     }
 }
@@ -177,12 +181,41 @@ impl LogGate {
     }
 }
 
+/// 把解密出的隧道内报文裁到 IP 头声明的长度。
+///
+/// WireGuard 规范要求发送方在加密前把 IP 包补零到 16 字节的整数倍，补的零属于
+/// 密文的一部分，解密后仍然跟在 IP 包后面，由接收方按 IP 头里的长度裁掉。
+/// 不是合法的 IPv4 / IPv6 报文、或者实际长度比头里声明的还短时返回 `false`，
+/// 调用方应当丢弃。
+fn trim_ip_padding(packet: &mut BytesMut) -> bool {
+    let declared = match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if header_len < 20 || total_len < header_len {
+                return false;
+            }
+            total_len
+        }
+        Some(6) if packet.len() >= 40 => {
+            40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]))
+        }
+        _ => return false,
+    };
+    if declared > packet.len() {
+        return false;
+    }
+    packet.truncate(declared);
+    true
+}
+
 /// 一条 WireGuard 传输：UDP socket + Noise 会话 + 对端地址。
 struct Transport {
     tunn: Mutex<Tunn>,
     socket: UdpSocket,
     peer: SocketAddr,
     reserved: Option<[u8; 3]>,
+    mtu: u16,
     created: Instant,
     /// 最近一次收到**通过认证**的报文（数据或 keepalive）距 `created` 的毫秒数。
     last_rx_ms: AtomicU64,
@@ -197,9 +230,10 @@ impl Transport {
         let tunn = Tunn::new(
             private_key,
             peer_public_key,
-            keys.preshared_key,
+            keys.preshared_key.map(PresharedKey::new),
             keys.keepalive_seconds,
-            rand::random::<u32>() >> 8, // Random index
+            // 每条传输只有一个对端，各用各的会话索引表即可。
+            IndexTable::from_os_rng(),
             Arc::new(RateLimiter::new(&peer_public_key, 0)),
         );
 
@@ -233,6 +267,7 @@ impl Transport {
             socket,
             peer,
             reserved: keys.reserved,
+            mtu: keys.mtu,
             created: Instant::now(),
             last_rx_ms: AtomicU64::new(NEVER),
             pending_confirm: Mutex::new(Vec::new()),
@@ -288,7 +323,7 @@ impl Transport {
     async fn send_ip_packet(&self, packet: BytesMut) -> std::io::Result<()> {
         let encrypted = {
             let mut tunn = self.tunn.lock();
-            tunn.handle_outgoing_packet(Packet::from_bytes(packet))
+            tunn.handle_outgoing_packet(Packet::from_bytes(packet), || self.mtu)
         };
         if let Some(wg_packet) = encrypted {
             let mut pkt: Packet = wg_packet.into();
@@ -330,7 +365,7 @@ impl Transport {
                 self.mark_rx();
                 let pkt: Packet = response.into();
                 let mut outbound = vec![BytesMut::from(pkt.as_bytes())];
-                for queued in tunn.get_queued_packets() {
+                for queued in tunn.get_queued_packets(|| self.mtu) {
                     let pkt: Packet = queued.into();
                     outbound.push(BytesMut::from(pkt.as_bytes()));
                 }
@@ -342,7 +377,16 @@ impl Transport {
                     log::trace!("WG: Received keepalive");
                     return (None, Vec::new());
                 }
-                (Some(BytesMut::from(decrypted.as_bytes())), Vec::new())
+                let mut ip_packet = BytesMut::from(decrypted.as_bytes());
+                if !trim_ip_padding(&mut ip_packet) {
+                    metrics::counter!("warp_rust_wg_rx_rejected_total").increment(1);
+                    log::debug!(
+                        "WG: dropped malformed inner packet ({} bytes)",
+                        ip_packet.len()
+                    );
+                    return (None, Vec::new());
+                }
+                (Some(ip_packet), Vec::new())
             }
         }
     }
@@ -845,7 +889,7 @@ pub(crate) mod testutil {
                 client_public,
                 None,
                 None,
-                7,
+                IndexTable::from_os_rng(),
                 Arc::new(RateLimiter::new(&peer_public, 0)),
             );
             let mut buf = vec![0u8; 65535];
@@ -860,7 +904,7 @@ pub(crate) mod testutil {
                     }
                     Some(ip) = inject_rx.recv() => {
                         let Some(to) = endpoint else { continue };
-                        if let Some(wg) = tunn.handle_outgoing_packet(Packet::from_bytes(ip)) {
+                        if let Some(wg) = tunn.handle_outgoing_packet(Packet::from_bytes(ip), || 1280) {
                             let mut pkt: Packet = wg.into();
                             stamp_reserved(pkt.buf_mut(), expect_reserved);
                             let _ = socket.send_to(pkt.as_bytes(), to).await;
@@ -893,11 +937,9 @@ pub(crate) mod testutil {
                             }
                             TunnResult::WriteToTunnel(decrypted) => {
                                 endpoint = Some(from);
-                                if !decrypted.is_empty() {
-                                    let _ = event_tx.send(PeerEvent::Ip(
-                                        from,
-                                        BytesMut::from(decrypted.as_bytes()),
-                                    ));
+                                let mut ip = BytesMut::from(decrypted.as_bytes());
+                                if !ip.is_empty() && trim_ip_padding(&mut ip) {
+                                    let _ = event_tx.send(PeerEvent::Ip(from, ip));
                                 }
                             }
                             TunnResult::Done | TunnResult::Err(_) => {}
@@ -917,6 +959,23 @@ pub(crate) mod testutil {
     }
 
     pub(crate) const CLIENT_PRIVATE: [u8; 32] = [0x11u8; 32];
+
+    /// 一个总长 `len` 字节的合法 IPv4 报文。载荷非零且以非零字节结尾，这样
+    /// 「补零没裁掉」和「裁多了」都会让逐字节比较失败。
+    pub(crate) fn ip_packet(len: usize) -> BytesMut {
+        assert!((21..=usize::from(u16::MAX)).contains(&len));
+        let mut packet = BytesMut::zeroed(len);
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[8] = 64; // TTL
+        packet[9] = 17; // UDP
+        packet[12..16].copy_from_slice(&[172, 16, 0, 2]);
+        packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        for (offset, byte) in packet[20..].iter_mut().enumerate() {
+            *byte = 0x80 | (offset as u8);
+        }
+        packet
+    }
 
     pub(crate) fn client_public() -> [u8; 32] {
         PublicKey::from(&StaticSecret::from(CLIENT_PRIVATE)).to_bytes()
@@ -946,6 +1005,52 @@ mod tests {
     use super::*;
 
     const RESERVED: [u8; 3] = [151, 54, 152];
+
+    /// 对端按规范把数据报文补零到 16 字节的整数倍，接收方必须按 IP 头声明的长度
+    /// 裁掉；头部不合法或者被截短的报文要丢弃，不能交给 netstack。
+    #[test]
+    fn inner_packets_are_trimmed_to_their_declared_ip_length() {
+        // IPv4：24 字节的报文被补到 32 字节。
+        let original = ip_packet(24);
+        let mut padded = original.clone();
+        padded.resize(32, 0);
+        assert!(trim_ip_padding(&mut padded));
+        assert_eq!(padded, original);
+
+        // 长度正好的报文原样通过。
+        let mut exact = ip_packet(48);
+        assert!(trim_ip_padding(&mut exact));
+        assert_eq!(exact, ip_packet(48));
+
+        // IPv6：40 字节头 + 5 字节载荷，补到 48 字节。
+        let mut v6 = BytesMut::zeroed(45);
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&5u16.to_be_bytes());
+        v6[40..].copy_from_slice(&[1, 2, 3, 4, 5]);
+        let expected = v6.clone();
+        v6.resize(48, 0);
+        assert!(trim_ip_padding(&mut v6));
+        assert_eq!(v6, expected);
+
+        // 头里声明的长度比实际收到的还长：报文被截断过，丢弃。
+        let mut truncated = ip_packet(40);
+        truncated.truncate(32);
+        assert!(!trim_ip_padding(&mut truncated));
+
+        // 总长小于头长、头长非法、版本号不对、不足一个头：全部丢弃。
+        let mut bad_total = ip_packet(24);
+        bad_total[2..4].copy_from_slice(&8u16.to_be_bytes());
+        assert!(!trim_ip_padding(&mut bad_total));
+        let mut bad_ihl = ip_packet(24);
+        bad_ihl[0] = 0x44;
+        assert!(!trim_ip_padding(&mut bad_ihl));
+        let mut bad_version = ip_packet(24);
+        bad_version[0] = 0x75;
+        assert!(!trim_ip_padding(&mut bad_version));
+        assert!(!trim_ip_padding(&mut BytesMut::from(&[0x45u8; 12][..])));
+        assert!(!trim_ip_padding(&mut BytesMut::from(&[0x60u8; 39][..])));
+        assert!(!trim_ip_padding(&mut BytesMut::new()));
+    }
 
     #[test]
     fn reserved_bytes_are_stamped_and_cleared() {
@@ -980,7 +1085,7 @@ mod tests {
         assert!(tunnel.time_since_last_rx().is_some());
 
         tunnel
-            .send_ip_packet(BytesMut::from(&[0x45u8; 40][..]))
+            .send_ip_packet(ip_packet(40))
             .await
             .expect("send data");
 
@@ -992,7 +1097,7 @@ mod tests {
                     assert_eq!(reserved, RESERVED, "每个报文头都必须携带 reserved");
                 }
                 PeerEvent::Ip(_, ip) => {
-                    assert_eq!(&ip[..], &[0x45u8; 40][..]);
+                    assert_eq!(&ip[..], &ip_packet(40)[..]);
                     saw_data = true;
                     break;
                 }
@@ -1028,11 +1133,7 @@ mod tests {
         let tx_task = tokio::spawn(async move { tx.run_send_loop().await });
 
         // 重连前先确认数据面是通的，并记下旧传输的源地址。
-        tunnel
-            .outgoing_sender()
-            .send(BytesMut::from(&[0x45u8; 32][..]))
-            .await
-            .unwrap();
+        tunnel.outgoing_sender().send(ip_packet(36)).await.unwrap();
         let old_source = loop {
             match tokio::time::timeout(Duration::from_secs(3), peer.events.recv())
                 .await
@@ -1051,30 +1152,26 @@ mod tests {
         assert_eq!(standby.peer_endpoint(), peer.addr);
         tunnel.activate_transport(standby).await;
 
-        tunnel
-            .outgoing_sender()
-            .send(BytesMut::from(&[0x46u8; 32][..]))
-            .await
-            .unwrap();
+        tunnel.outgoing_sender().send(ip_packet(52)).await.unwrap();
         let new_source = loop {
             match tokio::time::timeout(Duration::from_secs(3), peer.events.recv())
                 .await
                 .expect("peer should see data after reconnect")
                 .expect("peer alive")
             {
-                PeerEvent::Ip(from, ip) if ip[0] == 0x46 => break from,
+                PeerEvent::Ip(from, ip) if ip.len() == 52 => break from,
                 _ => {}
             }
         };
         assert_ne!(old_source, new_source, "重连后应当从新的 UDP socket 发出");
 
         // 对端回包必须经由新传输送达同一个 incoming 队列。
-        peer.inject.send(BytesMut::from(&[0x45u8; 24][..])).unwrap();
+        peer.inject.send(ip_packet(24)).unwrap();
         let delivered = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
             .await
             .expect("inbound packet after reconnect")
             .expect("incoming channel open");
-        assert_eq!(&delivered[..], &[0x45u8; 24][..]);
+        assert_eq!(&delivered[..], &ip_packet(24)[..]);
 
         rx_task.abort();
         tx_task.abort();
@@ -1113,28 +1210,24 @@ mod tests {
         tunnel.activate_transport(winner).await;
         drop(loser);
 
-        tunnel
-            .outgoing_sender()
-            .send(BytesMut::from(&[0x47u8; 32][..]))
-            .await
-            .unwrap();
+        tunnel.outgoing_sender().send(ip_packet(68)).await.unwrap();
         loop {
             match tokio::time::timeout(Duration::from_secs(3), peer.events.recv())
                 .await
                 .expect("peer should see data from the winner")
                 .expect("peer alive")
             {
-                PeerEvent::Ip(_, ip) if ip[0] == 0x47 => break,
+                PeerEvent::Ip(_, ip) if ip.len() == 68 => break,
                 _ => {}
             }
         }
 
-        peer.inject.send(BytesMut::from(&[0x45u8; 24][..])).unwrap();
+        peer.inject.send(ip_packet(24)).unwrap();
         let delivered = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
             .await
             .expect("return traffic must still be decryptable by the winning transport")
             .expect("incoming channel open");
-        assert_eq!(&delivered[..], &[0x45u8; 24][..]);
+        assert_eq!(&delivered[..], &ip_packet(24)[..]);
 
         rx_task.abort();
         tx_task.abort();

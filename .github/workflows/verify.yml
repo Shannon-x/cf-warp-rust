@@ -67,6 +67,12 @@ jobs:
           cargo test --manifest-path vendor/warp-wireguard-gen/Cargo.toml \
             --all-features --locked
 
+      # vendor/smoltcp 是上游 0.14.0 加丢包恢复补丁（见该目录的 README）。这里跑
+      # 上游全部单元测试加补丁自己的测试，确认补丁没有改坏 TCP 状态机的其它行为。
+      # 这个目录跟随上游代码风格，不做 fmt / clippy -D warnings。
+      - name: cargo test (vendored smoltcp)
+        run: cargo test --manifest-path vendor/smoltcp/Cargo.toml --lib --locked
+
       # 隧道原地重连、握手竞争、分片 netstack 这些测试都和时序有关。只跑一遍的话，
       # 「十次里挂一次」的竞态很容易溜过去，合并之后才在别人的 PR 上随机变红。
       # 这里连跑多轮（单线程与多线程交替，调度顺序不同），把偶发失败拦在合并之前。
