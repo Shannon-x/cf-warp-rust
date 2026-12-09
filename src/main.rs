@@ -9,6 +9,7 @@ mod config_watch;
 mod dns;
 mod egress;
 mod error;
+mod family;
 mod health;
 mod metrics;
 mod proxy;
@@ -112,6 +113,7 @@ async fn run(cli: Cli) -> Result<()> {
     );
     let health_flag = supervisor.health_flag();
     let egress_stats = supervisor.egress_stats();
+    let family_selector = supervisor.family_selector();
 
     let mut services = tokio::task::JoinSet::new();
     let supervisor_cancel = cancel.clone();
@@ -138,6 +140,7 @@ async fn run(cli: Cli) -> Result<()> {
                 socks_tunnel,
                 socks_health,
                 socks_egress,
+                family_selector,
                 socks_cancel,
             )
             .await,

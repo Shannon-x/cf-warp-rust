@@ -12,11 +12,12 @@ use crate::config::{AuthConfig, LimitsConfig, ServerConfig};
 use crate::dns::Resolver;
 use crate::egress::EgressStats;
 use crate::error::{Error, Result};
+use crate::family::FamilySelector;
 use crate::metrics::{
     M_AUTH_FAIL, M_BYTES_DOWN, M_BYTES_UP, M_CONNS_CLOSED, M_CONNS_OPENED, M_CONNS_REJECTED,
-    M_CONNS_REJECTED_DIAL_PRESSURE, M_CONNS_REJECTED_LOG_SUPPRESSED, M_CONNS_REJECTED_UNHEALTHY,
-    M_DIAL_ATTEMPT, M_DIAL_FAILURE, M_DIAL_TIMEOUT, M_HANDSHAKE_TIMEOUT, M_IDLE_TIMEOUT,
-    M_UDP_ASSOCIATES_ACTIVE,
+    M_CONNS_REJECTED_DIAL_PRESSURE, M_CONNS_REJECTED_FAMILY, M_CONNS_REJECTED_LOG_SUPPRESSED,
+    M_CONNS_REJECTED_UNHEALTHY, M_DIAL_ATTEMPT, M_DIAL_FAILURE, M_DIAL_TIMEOUT,
+    M_HANDSHAKE_TIMEOUT, M_IDLE_TIMEOUT, M_UDP_ASSOCIATES_ACTIVE,
 };
 use crate::proxy::udp;
 use crate::tunnel::{Tunnel, TunnelTcpConnection};
@@ -143,6 +144,7 @@ pub async fn serve(
     tunnel: Arc<Tunnel>,
     healthy: Arc<AtomicBool>,
     egress: Arc<EgressStats>,
+    families: Arc<FamilySelector>,
     cancel: CancellationToken,
 ) -> Result<()> {
     // 并发上限默认按物理内存自适应，不同机器上算出来的值不一样——必须打出来，
@@ -223,6 +225,7 @@ pub async fn serve(
                 let limits = limits.clone();
                 let healthy = healthy.clone();
                 let egress = egress.clone();
+                let families = families.clone();
                 let dial_semaphore = dial_semaphore.clone();
                 let parent_cancel = cancel.clone();
                 connections.spawn(async move {
@@ -230,7 +233,7 @@ pub async fn serve(
                     let _permit = permit;
                     if let Err(e) = handle(
                         stream, peer, server_ip, tunnel, resolver, auth, limits, healthy,
-                        egress, dial_semaphore, parent_cancel,
+                        egress, families, dial_semaphore, parent_cancel,
                     )
                     .await
                     {
@@ -253,6 +256,7 @@ async fn handle(
     limits: Arc<LimitsConfig>,
     healthy: Arc<AtomicBool>,
     egress: Arc<EgressStats>,
+    families: Arc<FamilySelector>,
     dial_semaphore: Arc<Semaphore>,
     parent_cancel: CancellationToken,
 ) -> Result<()> {
@@ -290,12 +294,15 @@ async fn handle(
                 proto.reply_error(&ReplyError::GeneralFailure).await?;
                 return Ok(());
             }
+            // 和 CONNECT 一样：启动后先等第一次地址族选择（有上限）。
+            families.wait_until_settled().await;
             return handle_udp_associate(
                 proto,
                 peer,
                 local_server_ip,
                 tunnel,
                 resolver,
+                families,
                 parent_cancel,
                 limits.idle_timeout,
             )
@@ -319,6 +326,11 @@ async fn handle(
         proto.reply_error(&ReplyError::GeneralFailure).await?;
         return Ok(());
     }
+
+    // `[egress] family = "auto"`：启动后第一次检测出结果之前稍等（有上限），
+    // 免得头几秒的连接落到有问题的那一族上。之后这一步立即返回。放在取建连
+    // permit 之前，等待期间不占建连名额。
+    families.wait_until_settled().await;
 
     // permit 只覆盖 DNS + 上游建连；进入 relay 后即释放，不压低已建立长连接并发。
     let _dial_permit = match dial_semaphore.try_acquire_owned() {
@@ -344,7 +356,7 @@ async fn handle(
 
     // v0.2.1：候选列表通过 happy eyeballs 拨号；upstream_addr 是实际胜出的地址
     let (upstream_addr, upstream) =
-        match happy_eyeballs_dial(tunnel.clone(), candidates, &limits).await {
+        match happy_eyeballs_dial(tunnel.clone(), candidates, &families, &limits).await {
             Ok(v) => {
                 // 业务拨号成败是健康判定的第三个信号。没有它，supervisor 对
                 // 「探针全绿但业务全挂」的选择性出口故障是完全失明的。
@@ -354,14 +366,25 @@ async fn handle(
             Err(e) => {
                 // TunnelNotReady 是我们自己在重建窗口里主动拒绝的，不代表出口
                 // 有问题；把它算进失败率会让重建期间的正常拒绝反过来触发下一轮
-                // 重建，形成自激循环。
-                if !matches!(e, Error::TunnelNotReady) {
-                    egress.record(false);
-                }
-                log_dial_failure(peer, &target, &e);
+                // 重建，形成自激循环。FamilyNotAllowed 同理：那是 strict_family
+                // 配置要求的拒绝，一次拨号都没有发出去。
                 let reply = match &e {
-                    Error::TunnelNotReady => ReplyError::GeneralFailure,
-                    _ => ReplyError::HostUnreachable,
+                    Error::TunnelNotReady => {
+                        log_dial_failure(peer, &target, &e);
+                        ReplyError::GeneralFailure
+                    }
+                    Error::FamilyNotAllowed(_) => {
+                        // 只记专门的计数：`conns_rejected_total` 是资源和健康
+                        // 原因的拒绝，用来看过载，不该混进配置要求的拒绝。
+                        counter!(M_CONNS_REJECTED_FAMILY).increment(1);
+                        debug!(%peer, %target, error = %e, "target rejected by strict_family");
+                        ReplyError::NetworkUnreachable
+                    }
+                    _ => {
+                        egress.record(false);
+                        log_dial_failure(peer, &target, &e);
+                        ReplyError::HostUnreachable
+                    }
                 };
                 proto.reply_error(&reply).await?;
                 return Ok(());
@@ -460,6 +483,7 @@ async fn handshake_and_read_command(
 }
 
 /// 处理 SOCKS5 UDP ASSOCIATE。
+#[allow(clippy::too_many_arguments)]
 async fn handle_udp_associate(
     proto: fast_socks5::server::Socks5ServerProtocol<
         TcpStream,
@@ -469,6 +493,7 @@ async fn handle_udp_associate(
     server_ip: IpAddr,
     tunnel: Arc<Tunnel>,
     resolver: Arc<Resolver>,
+    families: Arc<FamilySelector>,
     parent_cancel: CancellationToken,
     idle_timeout: Duration,
 ) -> Result<()> {
@@ -492,8 +517,16 @@ async fn handle_udp_associate(
         let resolver = resolver.clone();
         let token = relay_token.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                udp::run_relay(relay_bind, tunnel, resolver, peer.ip(), idle_timeout, token).await
+            if let Err(e) = udp::run_relay(
+                relay_bind,
+                tunnel,
+                resolver,
+                families,
+                peer.ip(),
+                idle_timeout,
+                token,
+            )
+            .await
             {
                 warn!(error = %e, "udp relay exited with error");
             }
@@ -545,30 +578,16 @@ async fn resolve_target(resolver: &Resolver, target: &TargetAddr) -> Result<Vec<
 /// 有界 Happy Eyeballs：完整尝试 DNS 候选，错峰启动且限制同时在飞数量。
 async fn happy_eyeballs_dial(
     tunnel: Arc<Tunnel>,
-    mut candidates: Vec<SocketAddr>,
+    candidates: Vec<SocketAddr>,
+    families: &FamilySelector,
     limits: &LimitsConfig,
 ) -> Result<(SocketAddr, TunnelTcpConnection)> {
-    if candidates.is_empty() {
-        return Err(Error::other("no upstream candidates"));
-    }
-
-    // 隧道无 IPv6 出口时丢弃 v6 候选：否则会向 netstack 发起注定 `Ipv6NotSupported`
-    // 的拨号，浪费一次 socket 分配。仅 v6 而隧道无 v6 时直接报不可达。
-    candidates = if tunnel.has_ipv6() {
-        candidates
-    } else {
-        let v4_only: Vec<SocketAddr> = candidates.into_iter().filter(|a| a.is_ipv4()).collect();
-        if v4_only.is_empty() {
-            return Err(Error::other(
-                "target resolved to IPv6 only, but tunnel has no IPv6 route",
-            ));
-        }
-        v4_only
-    };
-
-    let mut seen = HashSet::new();
-    candidates.retain(|addr| seen.insert(*addr));
-    candidates.truncate(limits.max_dial_candidates);
+    let candidates = usable_candidates(
+        candidates,
+        tunnel.has_ipv6(),
+        families,
+        limits.max_dial_candidates,
+    )?;
 
     staggered_dial(
         candidates,
@@ -581,6 +600,41 @@ async fn happy_eyeballs_dial(
         },
     )
     .await
+}
+
+/// 从 DNS 候选里筛出真正要拨的地址。
+///
+/// 1. 隧道无 IPv6 出口时丢弃 v6 候选：否则会向 netstack 发起注定
+///    `Ipv6NotSupported` 的拨号，浪费一次 socket 分配。仅 v6 而隧道无 v6 时直接
+///    报不可达。
+/// 2. 按出口地址族的选择筛（见 `crate::family`）：选定了某一族时，有这一族地址
+///    的目标只留这一族——后面的错峰竞速里就不会再有另一族的连接发出去。
+/// 3. 去重，再截到 `max_candidates`。截断放在最后，名额才不会被筛掉的那一族占走。
+pub(crate) fn usable_candidates(
+    candidates: Vec<SocketAddr>,
+    tunnel_has_ipv6: bool,
+    families: &FamilySelector,
+    max_candidates: usize,
+) -> Result<Vec<SocketAddr>> {
+    if candidates.is_empty() {
+        return Err(Error::other("no upstream candidates"));
+    }
+    let reachable: Vec<SocketAddr> = if tunnel_has_ipv6 {
+        candidates
+    } else {
+        let v4_only: Vec<SocketAddr> = candidates.into_iter().filter(|a| a.is_ipv4()).collect();
+        if v4_only.is_empty() {
+            return Err(Error::other(
+                "target resolved to IPv6 only, but tunnel has no IPv6 route",
+            ));
+        }
+        v4_only
+    };
+    let mut chosen = families.select(reachable)?;
+    let mut seen = HashSet::new();
+    chosen.retain(|addr| seen.insert(*addr));
+    chosen.truncate(max_candidates);
+    Ok(chosen)
 }
 
 async fn staggered_dial<C, D, Fut>(
@@ -884,6 +938,7 @@ pub(crate) async fn coordinate_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{EgressConfig, FamilyMode};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrdering};
     use tokio::sync::Notify;
 
@@ -907,6 +962,140 @@ mod tests {
     #[tokio::test]
     async fn bind_listener_succeeds_on_free_port() {
         assert!(bind_listener("127.0.0.1:0".parse().unwrap()).await.is_ok());
+    }
+
+    fn families(family: FamilyMode, strict_family: bool) -> FamilySelector {
+        FamilySelector::new(
+            &EgressConfig {
+                family,
+                strict_family,
+            },
+            true,
+        )
+    }
+
+    fn addrs(list: &[&str]) -> Vec<SocketAddr> {
+        list.iter().map(|addr| addr.parse().unwrap()).collect()
+    }
+
+    const V4_A: &str = "192.0.2.1:443";
+    const V4_B: &str = "192.0.2.2:443";
+    const V4_C: &str = "192.0.2.3:443";
+    const V6_A: &str = "[2001:db8::1]:443";
+    const V6_B: &str = "[2001:db8::2]:443";
+
+    #[test]
+    fn candidates_keep_their_order_when_both_families_are_used() {
+        let dual = families(FamilyMode::Dual, false);
+        let candidates = addrs(&[V6_A, V4_A, V6_B, V4_B]);
+        assert_eq!(
+            usable_candidates(candidates.clone(), true, &dual, 8).unwrap(),
+            candidates
+        );
+        assert_eq!(
+            usable_candidates(addrs(&[V6_A, V4_A, V6_A, V4_A]), true, &dual, 8).unwrap(),
+            addrs(&[V6_A, V4_A]),
+            "重复的地址只拨一次"
+        );
+        assert_eq!(
+            usable_candidates(candidates, false, &dual, 8).unwrap(),
+            addrs(&[V4_A, V4_B]),
+            "隧道没有 IPv6 地址时不拨 IPv6"
+        );
+        assert!(usable_candidates(addrs(&[V6_A]), false, &dual, 8).is_err());
+        assert!(usable_candidates(Vec::new(), true, &dual, 8).is_err());
+    }
+
+    /// 截断必须在按地址族筛选之后：否则名额先被另一族占掉，筛完只剩一个候选。
+    #[test]
+    fn candidate_limit_applies_after_the_family_choice() {
+        let ipv6 = families(FamilyMode::Ipv6, false);
+        assert_eq!(
+            usable_candidates(addrs(&[V6_A, V4_A, V4_B, V4_C, V6_B]), true, &ipv6, 2).unwrap(),
+            addrs(&[V6_A, V6_B])
+        );
+    }
+
+    #[test]
+    fn ipv6_mode_on_a_tunnel_without_ipv6() {
+        let lenient = families(FamilyMode::Ipv6, false);
+        assert_eq!(
+            usable_candidates(addrs(&[V6_A, V4_A]), false, &lenient, 8).unwrap(),
+            addrs(&[V4_A]),
+            "没有 IPv6 出口时退到 IPv4，而不是全部拒绝"
+        );
+        let strict = families(FamilyMode::Ipv6, true);
+        assert!(matches!(
+            usable_candidates(addrs(&[V6_A, V4_A]), false, &strict, 8),
+            Err(Error::FamilyNotAllowed("IPv6"))
+        ));
+    }
+
+    /// 记录每个被拨的地址；IPv6 地址要 `v6_takes` 才连上，IPv4 地址立刻连上。
+    async fn dial_with_slow_ipv6(
+        selector: &FamilySelector,
+        v6_takes: Duration,
+    ) -> (SocketAddr, Vec<SocketAddr>) {
+        let candidates = usable_candidates(addrs(&[V6_A, V4_A]), true, selector, 8).unwrap();
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dialed_by_closure = dialed.clone();
+        let (winner, ()) = staggered_dial(
+            candidates,
+            Duration::from_millis(250),
+            Duration::from_secs(8),
+            2,
+            move |addr| {
+                let dialed = dialed_by_closure.clone();
+                async move {
+                    dialed.lock().unwrap().push(addr);
+                    if addr.is_ipv6() {
+                        tokio::time::sleep(v6_takes).await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("one candidate connects");
+        let dialed = dialed.lock().unwrap().clone();
+        (winner, dialed)
+    }
+
+    /// v0.5.2 的问题：IPv6 比错峰间隔慢一点，IPv4 就并行发出并抢先连上，连接
+    /// 落到 IPv4 出口。`dual` 模式下这仍然是预期行为。
+    #[tokio::test(start_paused = true)]
+    async fn slow_ipv6_falls_back_to_ipv4_when_both_families_are_used() {
+        let dual = families(FamilyMode::Dual, false);
+        let (winner, dialed) = dial_with_slow_ipv6(&dual, Duration::from_secs(1)).await;
+        assert!(winner.is_ipv4());
+        assert_eq!(dialed, addrs(&[V6_A, V4_A]));
+    }
+
+    /// 「只用 IPv6」：IPv6 再慢也等它，IPv4 一次都不会被拨。
+    #[tokio::test(start_paused = true)]
+    async fn slow_ipv6_never_falls_back_to_ipv4_in_ipv6_mode() {
+        let ipv6 = families(FamilyMode::Ipv6, false);
+        let (winner, dialed) = dial_with_slow_ipv6(&ipv6, Duration::from_secs(3)).await;
+        assert!(winner.is_ipv6());
+        assert_eq!(dialed, addrs(&[V6_A]));
+    }
+
+    /// `auto`：检测到 IPv4 出口有问题之后，效果和「只用 IPv6」一样。
+    #[tokio::test(start_paused = true)]
+    async fn auto_stops_falling_back_once_ipv4_is_known_to_be_bad() {
+        use crate::reputation::{ExitCheck, Verdict};
+
+        let auto = families(FamilyMode::Auto, false);
+        let (winner, _) = dial_with_slow_ipv6(&auto, Duration::from_secs(1)).await;
+        assert!(winner.is_ipv4(), "还没有检测结果时两族都用");
+
+        auto.observe(&ExitCheck {
+            v4: Verdict::ChinaRegion("HTTP 302 跳转到 www.google.com.hk".into()),
+            v6: Some(Verdict::Clean),
+        });
+        let (winner, dialed) = dial_with_slow_ipv6(&auto, Duration::from_secs(3)).await;
+        assert!(winner.is_ipv6());
+        assert_eq!(dialed, addrs(&[V6_A]));
     }
 
     #[tokio::test]

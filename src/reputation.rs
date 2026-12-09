@@ -28,7 +28,10 @@
 //! 字符串。「无法判断」不触发换 IP 这一点同样重要——否则 Google 自己的一次
 //! 抖动，或者隧道短暂不通，都会白白消耗一个新账户。
 //!
-//! IPv4 和 IPv6 出口是两个不同的地址，会被分别标记，所以两个地址族各探一次。
+//! IPv4 和 IPv6 出口是两个不同的地址，会被分别标记，所以两个地址族各探一次，
+//! 并且**分开下结论**（[`ExitCheck`]）。要不要换 IP 只看实际在用的那一族：
+//! IPv4 被当成中国大陆 IP 而 IPv6 正常的机器，把新连接引到 IPv6 上就行了，不必
+//! 换 IP（见 `crate::family`）。
 //!
 //! # 被当成中国大陆 IP（俗称「送中」）
 //!
@@ -50,6 +53,7 @@
 
 use crate::config::ReputationConfig;
 use crate::dns::Resolver;
+use crate::family::{Family, FamilySelector};
 use crate::supervisor::SupervisorEvent;
 use crate::tunnel::{ProbeDialer, Tunnel};
 use metrics::{counter, gauge};
@@ -88,8 +92,12 @@ const CHINA_REDIRECT_MARKER: &str = "pref=hkredirect";
 /// 写进日志的跳转地址最多保留这么多字符（完整地址带一长串签名参数）。
 const MAX_LOGGED_LOCATION_CHARS: usize = 120;
 
-/// 监测任务启动后先等这么久再做第一次探测，让隧道和 DNS 先稳定下来。
-const STARTUP_DELAY: Duration = Duration::from_secs(20);
+/// 第一次探测之前，每隔这么久看一次隧道是否已经通过健康探针；通过了就立刻探。
+///
+/// v0.5.2 及之前是固定等 20 秒。`[egress] family = "auto"` 要靠第一次探测的
+/// 结果决定新连接走哪一族，启动后的新连接在等它（见
+/// `FamilySelector::wait_until_settled`），等不了那么久。
+const STARTUP_POLL: Duration = Duration::from_millis(250);
 
 /// `{q}` 的替换词：普通人会搜的日常词，避免每次探测都是同一条请求。
 const QUERIES: [&str; 12] = [
@@ -118,6 +126,15 @@ pub enum Verdict {
     ChinaRegion(String),
     /// 没能得到结论；附带原因。
     Inconclusive(String),
+}
+
+/// 一轮探测对一个出口的两个地址族各自的判定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitCheck {
+    /// IPv4 出口。
+    pub v4: Verdict,
+    /// IPv6 出口；`None` 表示这条隧道没有 IPv6 地址，不存在 IPv6 出口。
+    pub v6: Option<Verdict>,
 }
 
 /// 出口 IP 需要更换的原因。
@@ -306,8 +323,8 @@ fn shorten(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// 汇总多次探测：任何一次被标记即被标记；其次，任何一次被当成中国大陆 IP 即
-/// 算中国大陆 IP；否则只要有一次通过就算干净。
+/// 汇总同一个地址族上的多次探测：任何一次被标记即被标记；其次，任何一次被
+/// 当成中国大陆 IP 即算中国大陆 IP；否则只要有一次通过就算干净。
 pub fn combine(verdicts: Vec<(String, Verdict)>) -> Verdict {
     let mut flagged = Vec::new();
     let mut china = Vec::new();
@@ -531,56 +548,76 @@ async fn fetch(
         .map_err(|_| format!("timed out after {timeout:?}"))?
 }
 
-/// 经 `dialer` 所绑定的那条隧道探测一遍全部 URL，给出对它出口的判定。
-pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationConfig) -> Verdict {
-    let mut verdicts = Vec::new();
+/// 经 `family` 那一族的出口探测一次 `url`。`addr` 为 `None`（域名没有这一族的
+/// 地址，或者隧道没有这一族的出口）时不探。
+async fn probe(
+    dialer: &ProbeDialer,
+    url: &ProbeUrl,
+    family: Family,
+    addr: Option<SocketAddr>,
+    cfg: &ReputationConfig,
+) -> Option<(String, Verdict)> {
+    let addr = addr?;
+    let path = url.request_path();
+    let verdict = match fetch(dialer, addr, url, &path, &cfg.user_agent, cfg.timeout).await {
+        Ok(response) => {
+            debug!(
+                host = %url.host,
+                path = %path,
+                family = family.name(),
+                status = response.status,
+                location = response.location.as_deref().unwrap_or(""),
+                "reputation probe response"
+            );
+            classify_for(&response, cfg)
+        }
+        Err(e) => Verdict::Inconclusive(e),
+    };
+    Some((format!("{} ({})", url.label(), family.name()), verdict))
+}
+
+/// 经 `dialer` 所绑定的那条隧道探测一遍全部 URL，对它的 IPv4 出口和 IPv6 出口
+/// 分别给出判定。
+pub async fn check(dialer: &ProbeDialer, resolver: &Resolver, cfg: &ReputationConfig) -> ExitCheck {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for raw in &cfg.urls {
         let url = match ProbeUrl::parse(raw) {
             Ok(url) => url,
             Err(e) => {
-                verdicts.push((raw.clone(), Verdict::Inconclusive(e)));
+                v4.push((raw.clone(), Verdict::Inconclusive(e.clone())));
+                v6.push((raw.clone(), Verdict::Inconclusive(e)));
                 continue;
             }
         };
         let addrs = match resolver.resolve_dual(&url.host, url.port).await {
             Ok(addrs) => addrs,
             Err(e) => {
-                verdicts.push((
-                    url.label(),
-                    Verdict::Inconclusive(format!("DNS 解析失败: {e}")),
-                ));
+                let verdict = Verdict::Inconclusive(format!("DNS 解析失败: {e}"));
+                v4.push((url.label(), verdict.clone()));
+                v6.push((url.label(), verdict));
                 continue;
             }
         };
-        // 每个地址族各探一个地址：v4 / v6 出口是两个不同的 IP。
-        let v4 = addrs.iter().copied().find(SocketAddr::is_ipv4);
-        let v6 = addrs
+        // 每个地址族各探一个地址：v4 / v6 出口是两个不同的 IP。两族同时探——
+        // 它们互不相干，而启动后的第一轮有新连接在等结果。
+        let v4_addr = addrs.iter().copied().find(SocketAddr::is_ipv4);
+        let v6_addr = addrs
             .iter()
             .copied()
             .find(SocketAddr::is_ipv6)
             .filter(|_| dialer.has_ipv6());
-        for addr in [v4, v6].into_iter().flatten() {
-            let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
-            let path = url.request_path();
-            let verdict = match fetch(dialer, addr, &url, &path, &cfg.user_agent, cfg.timeout).await
-            {
-                Ok(response) => {
-                    debug!(
-                        host = %url.host,
-                        path = %path,
-                        family,
-                        status = response.status,
-                        location = response.location.as_deref().unwrap_or(""),
-                        "reputation probe response"
-                    );
-                    classify_for(&response, cfg)
-                }
-                Err(e) => Verdict::Inconclusive(e),
-            };
-            verdicts.push((format!("{} ({family})", url.label()), verdict));
-        }
+        let (on_v4, on_v6) = tokio::join!(
+            probe(dialer, &url, Family::V4, v4_addr, cfg),
+            probe(dialer, &url, Family::V6, v6_addr, cfg),
+        );
+        v4.extend(on_v4);
+        v6.extend(on_v6);
     }
-    combine(verdicts)
+    ExitCheck {
+        v4: combine(v4),
+        v6: dialer.has_ipv6().then(|| combine(v6)),
+    }
 }
 
 /// 出口的基本信息，来自 Cloudflare 的 `cdn-cgi/trace`。
@@ -618,7 +655,15 @@ fn parse_trace(body: &str) -> ExitInfo {
 }
 
 /// 查询 `dialer` 所绑定隧道的出口 IP（仅用于日志，失败时返回空信息）。
-pub async fn exit_info(dialer: &ProbeDialer, resolver: &Resolver, timeout: Duration) -> ExitInfo {
+///
+/// `in_use`：只用某一族时报告那一族的出口——日志里写一个没在用的 IP 只会误导。
+/// 两族都用（`None`）时报告 IPv4 出口：各类 IP 库主要按 v4 地址说话。
+pub async fn exit_info(
+    dialer: &ProbeDialer,
+    resolver: &Resolver,
+    timeout: Duration,
+    in_use: Option<Family>,
+) -> ExitInfo {
     let url = ProbeUrl {
         host: "www.cloudflare.com".into(),
         port: 443,
@@ -627,13 +672,7 @@ pub async fn exit_info(dialer: &ProbeDialer, resolver: &Resolver, timeout: Durat
     let Ok(addrs) = resolver.resolve_dual(&url.host, url.port).await else {
         return ExitInfo::default();
     };
-    // 优先报告 IPv4 出口：Google 的拦截和各类 IP 库主要按 v4 地址说话。
-    let Some(addr) = addrs
-        .iter()
-        .copied()
-        .find(SocketAddr::is_ipv4)
-        .or_else(|| addrs.first().copied())
-    else {
+    let Some(addr) = trace_target(&addrs, in_use, dialer.has_ipv6()) else {
         return ExitInfo::default();
     };
     match fetch(dialer, addr, &url, &url.path, "warp-rust", timeout).await {
@@ -649,6 +688,27 @@ pub async fn exit_info(dialer: &ProbeDialer, resolver: &Resolver, timeout: Durat
     }
 }
 
+/// 选一个地址去问出口 IP：优先 `in_use` 那一族，其次 IPv4，最后有什么用什么。
+/// 隧道没有 IPv6 地址时不选 IPv6 地址。
+fn trace_target(
+    addrs: &[SocketAddr],
+    in_use: Option<Family>,
+    tunnel_has_ipv6: bool,
+) -> Option<SocketAddr> {
+    let reachable = |addr: &&SocketAddr| addr.is_ipv4() || tunnel_has_ipv6;
+    let of = |family: Family| {
+        addrs
+            .iter()
+            .filter(reachable)
+            .find(|addr| Family::of(addr) == family)
+            .copied()
+    };
+    in_use
+        .and_then(of)
+        .or_else(|| of(Family::V4))
+        .or_else(|| addrs.iter().find(reachable).copied())
+}
+
 fn record(verdict: &Verdict) {
     let result = match verdict {
         Verdict::Clean => "clean",
@@ -659,15 +719,17 @@ fn record(verdict: &Verdict) {
     counter!(M_REPUTATION_CHECK, "result" => result).increment(1);
 }
 
-/// 周期性探测当前出口；连续 `confirm_checks` 次有问题（被标记，或被当成中国大陆
-/// IP）后通知 supervisor 换 IP。
+/// 周期性探测当前出口；实际在用的那一族连续 `confirm_checks` 次有问题（被标记，
+/// 或被当成中国大陆 IP）后通知 supervisor 换 IP。
 ///
-/// 这个任务只负责「发现」。要不要换、多久能换一次由 supervisor 决定——那里有
-/// 冷却、每小时上限和地区止损，这里不必关心。
+/// 这个任务只负责「发现」。新连接走哪一族由 `families` 根据每一轮的结果决定；
+/// 要不要换、多久能换一次由 supervisor 决定——那里有冷却、每小时上限和地区
+/// 止损，这里不必关心。
 pub async fn monitor_loop(
     tunnel: Arc<Tunnel>,
     resolver: Arc<Resolver>,
     cfg: ReputationConfig,
+    families: Arc<FamilySelector>,
     healthy: Arc<AtomicBool>,
     tx: mpsc::Sender<SupervisorEvent>,
     cancel: CancellationToken,
@@ -676,10 +738,13 @@ pub async fn monitor_loop(
         interval = ?cfg.check_interval,
         confirm_checks = cfg.confirm_checks,
         detect_cn_region = cfg.detect_cn_region,
+        family = ?families.mode(),
         urls = ?cfg.urls,
         "exit IP reputation monitor started"
     );
-    let mut delay = STARTUP_DELAY.min(cfg.check_interval);
+    // 第一次探测不等：隧道一通过健康探针就探。
+    let mut delay = Duration::ZERO;
+    let mut checked_once = false;
     let mut streak = 0u32;
     // 上一次已经上报给 supervisor 的问题。同一个问题持续存在时只在第一次用 warn
     // 报告：之后每一轮「要不要换、为什么没换」由 supervisor 的日志说明。
@@ -696,18 +761,31 @@ pub async fn monitor_loop(
         delay = cfg.check_interval;
 
         // 隧道不健康时探测必然失败，结论也没有意义；恢复流程优先。
+        let retry_delay = if checked_once {
+            cfg.recheck_delay
+        } else {
+            STARTUP_POLL
+        };
         if !healthy.load(Ordering::Acquire) {
-            delay = cfg.recheck_delay;
+            delay = retry_delay;
             continue;
         }
         let Ok(dialer) = tunnel.probe_dialer() else {
-            delay = cfg.recheck_delay;
+            delay = retry_delay;
             continue;
         };
         let observed_at = std::time::Instant::now();
-        let verdict = check(&dialer, &resolver, &cfg).await;
-        record(&verdict);
-        let (problem, reason) = match verdict {
+        let exit = check(&dialer, &resolver, &cfg).await;
+        checked_once = true;
+        let seen = families.observe(&exit);
+        debug!(
+            ipv4 = ?exit.v4,
+            ipv6 = ?exit.v6,
+            policy = ?seen.policy,
+            "exit IP reputation check"
+        );
+        record(&seen.verdict);
+        let (problem, reason) = match seen.verdict {
             Verdict::Clean => {
                 if streak > 0 || reported.is_some() {
                     info!("exit IP passes the Google check again");
@@ -720,6 +798,9 @@ pub async fn monitor_loop(
             }
             Verdict::Inconclusive(reason) => {
                 debug!(reason, "exit IP reputation check inconclusive");
+                if seen.recheck_soon {
+                    delay = cfg.recheck_delay;
+                }
                 continue;
             }
             Verdict::Flagged(reason) => (ExitProblem::Flagged, reason),
@@ -1168,6 +1249,30 @@ mod tests {
         assert!(result.is_err());
         let (result, _) = exchange(b"HTTP/1.1 200 OK\r\nContent-Le").await;
         assert!(result.is_err(), "truncated header must not parse");
+    }
+
+    /// 日志里报告的出口 IP 要是实际在用的那一族的。
+    #[test]
+    fn exit_ip_lookup_targets_the_family_in_use() {
+        let v4: SocketAddr = "104.16.1.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700::1]:443".parse().unwrap();
+        let both = [v6, v4];
+
+        assert_eq!(
+            trace_target(&both, None, true),
+            Some(v4),
+            "两族都用时报 IPv4"
+        );
+        assert_eq!(trace_target(&both, Some(Family::V4), true), Some(v4));
+        assert_eq!(trace_target(&both, Some(Family::V6), true), Some(v6));
+        assert_eq!(
+            trace_target(&both, Some(Family::V6), false),
+            Some(v4),
+            "隧道没有 IPv6 地址时问不到 IPv6 出口"
+        );
+        assert_eq!(trace_target(&[v6], None, true), Some(v6));
+        assert_eq!(trace_target(&[v6], None, false), None);
+        assert_eq!(trace_target(&[], Some(Family::V6), true), None);
     }
 
     #[test]

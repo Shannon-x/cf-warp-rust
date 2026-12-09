@@ -20,6 +20,11 @@ pub enum Error {
     #[error("tunnel not ready")]
     TunnelNotReady,
 
+    /// `[egress] strict_family = true` 时，目标没有选定那一族的地址。这是配置
+    /// 要求的拒绝，不代表出口有问题。
+    #[error("target has no {0} address and [egress] strict_family forbids the other family")]
+    FamilyNotAllowed(&'static str),
+
     #[error("DNS lookup returned no IPv4 result for {0}")]
     DnsNoIpv4(String),
 

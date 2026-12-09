@@ -7,7 +7,7 @@
 - **首次启动自动注册** Cloudflare WARP 账号；凭据持久化到 `data/account.json`（权限 0600）。后续重启复用同一身份，不会重复消耗注册配额。
 - **SOCKS5 CONNECT 与 UDP ASSOCIATE 同时支持。** UDP 报文走 WireGuard 隧道里的用户态 UDP socket，DNS、QUIC 等场景端到端可用，不是只能跑 TCP。
 - **用户态 WireGuard**，基于 [`wireguard-netstack`](https://crates.io/crates/wireguard-netstack)（本仓库在 `vendor/` 下做了 fork，新增 UDP 暴露）。**无需 `wg-quick`、无需 TUN 设备、无需 root**。
-- **Google 人机验证自动换 IP**（v0.5.0）：后台定期经隧道探测 Google，发现当前 WARP 出口 IP 被判为「异常流量」时，自动注册新账户换一个出口 IP——新隧道先建好、确认没被标记才切换，旧连接不会被切断。v0.5.1 起，出口 IP 被 Google 当成中国大陆 IP（俗称「送中」）时同样会换。详见下文「出口 IP 被 Google 标记时自动换 IP」。
+- **Google 人机验证自动换 IP**（v0.5.0）：后台定期经隧道探测 Google，发现当前 WARP 出口 IP 被判为「异常流量」时，自动注册新账户换一个出口 IP——新隧道先建好、确认没被标记才切换，旧连接不会被切断。v0.5.1 起，出口 IP 被 Google 当成中国大陆 IP（俗称「送中」）时同样会换。v0.5.3 起 IPv4、IPv6 出口分开判断：只有一族有问题时不换 IP，新连接自动只走正常的那一族；也可以固定只用 IPv6 或只用 IPv4。详见下文「出口 IP 被 Google 标记时自动换 IP」。
 - **带自愈的 supervisor**，四级恢复阶梯：重连 → 刷新配置 → 重新注册（带 10 分钟冷却防止 Cloudflare 限流）→ 轮转到 `data/identities/` 中的下一个身份。前两级是**原地重连**（v0.5.0）：只换 UDP socket 和 WireGuard 会话，已建立的连接不受影响。默认每 30 秒并发探测 3 个独立公网目标，2 个成功才判定出口健康；WARP 连接会保留全部 DNS A/AAAA 与 API 地址，并按 `(IP, port)` 在 2408/500/1701/4500 间有界故障转移。
 - **SIGTERM/SIGINT 优雅停机**，所有子任务响应 CancellationToken，WireGuard 后台任务正常 abort，无残留。
 - **Prometheus 指标** 暴露在 `/metrics` 端点（默认 `127.0.0.1:9090`）：连接数、流量字节、探针成败、UDP 回压/丢包、隧道重建与活跃 generation、重注册次数、身份轮转次数、活跃 UDP ASSOCIATE 数。
@@ -38,7 +38,7 @@
 
 Google 会把部分 WARP 出口 IP 判为「异常流量」，访问时弹出人机验证。v0.5.0 起默认开启自动处理：
 
-1. 每 5 分钟经隧道向 Google 首页和搜索页各发一次请求（IPv4、IPv6 出口各一次）。任意一个被 `302` 到 `/sorry/…` 或返回 `429` 即为被标记；连不上、超时等情况不算。v0.5.2 起默认加上了首页：Google 对首页和搜索页的拦截是分开判断的，出现过首页要求人机验证而搜索页正常的情况。配置文件里显式写了 `[reputation] urls` 的，需要自己把 `"https://www.google.com/"` 加进去。
+1. 每 5 分钟经隧道向 Google 首页和搜索页各发一次请求（IPv4、IPv6 出口各一次）。任意一个被 `302` 到 `/sorry/…` 或返回 `429` 即为这一族的出口被标记；连不上、超时等情况不算。v0.5.3 起两族分开下结论，要不要换 IP 只看实际在用的那一族（见下文「IPv4 / IPv6 出口分开判断」）。v0.5.2 起默认加上了首页：Google 对首页和搜索页的拦截是分开判断的，出现过首页要求人机验证而搜索页正常的情况。配置文件里显式写了 `[reputation] urls` 的，需要自己把 `"https://www.google.com/"` 加进去。
 2. 连续 2 次被标记后，注册一个新的 WARP 账户（新账户通常会分到不同的出口 IP）。`data/identities/` 里有预注册账户时优先用它们。
 3. 新账户的隧道先在旁路建好，并经它再探测一次 Google。干净才切换；不干净就注销这个候选账户再换下一个，每轮最多 4 个。
 4. 切换后新连接走新隧道，旧隧道保留 5 分钟让在途连接结束，随后注销旧账户。
@@ -66,7 +66,7 @@ INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到
 Google 自己的 IP 定位库有时会把海外的 WARP 出口 IP 归到中国大陆（俗称「送中」）：搜索被引到 `google.com.hk`，Gemini、YouTube Premium 等按地区开放的服务不可用。这种情况不弹人机验证，上面的检测发现不了，v0.5.1 起一并处理：
 
 - **判定**：用的还是上面那些探测请求，不增加请求量。`www.google.com` 返回 `302`，且跳转目标的主机名是 `google.com.hk` / `google.cn`，或跳转地址里带 `pref=hkredirect`，即判为被当成中国大陆 IP。其他国家和地区的域名跳转不算。
-- **处理**：与人机验证相同。连续 2 次确认后注册新账户，新出口既没被标记、地区也正常才切换。IPv4、IPv6 出口任意一个被当成中国大陆 IP 都会触发。
+- **处理**：与人机验证相同。连续 2 次确认后注册新账户，新出口既没被标记、地区也正常才切换。v0.5.3 起只看实际在用的那一族：IPv4 出口被当成中国大陆 IP 而 IPv6 出口正常时不换 IP，新连接改为只走 IPv6（见下一节）。
 - **止损**：换 IP 对这种情况不一定有用。Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都是同一类地址。所以连续 3 轮（`cn_region_give_up_after`）都换不到地区正常的出口后，程序暂停因地区换 IP 12 小时（`cn_region_pause`），期满再试一轮。暂停期间检测照常进行；人机验证触发的换 IP 也照常进行，只是不再要求新出口的地区正常。
 - 不需要这项检测：`[reputation] detect_cn_region = false`。
 
@@ -88,6 +88,55 @@ curl -s -o /dev/null -D - -A 'Mozilla/5.0' -x socks5h://127.0.0.1:1080 \
 只有一行 `HTTP/… 200` 是正常；`location` 指向 `google.com.hk` 就是被当成了中国大陆 IP，指向 `/sorry/` 是人机验证。
 
 对应指标：`warp_rust_reputation_cn_region`（当前是否被当成中国大陆 IP）、`warp_rust_reputation_check_total{result="cn_region"}`；`warp_rust_reputation_rotation_total` 新增两个 `result`：`cn_region_gave_up`（进入暂停）、`cn_region_paused`（暂停期内跳过）。
+
+### IPv4 / IPv6 出口分开判断，自动选用（v0.5.3）
+
+一个 WARP 账户有一个 IPv4 出口和一个 IPv6 出口，这是两个不同的 IP，Google 对它们的判断经常不一样。现场遇到的典型情况：IPv4 出口被当成中国大陆 IP（跳香港、Gemini 不可用），同一个账户的 IPv6 出口完全正常。v0.5.2 及之前在这种机器上有两个问题：
+
+- 拨号是 Happy Eyeballs：IPv6 先发，稍慢一点（默认 200ms）就并行试 IPv4，谁先连上用谁，所以总有一部分连接落到 IPv4 出口上；
+- 检测把两族合在一起下结论：IPv4 有问题就换 IP，而地区问题换不掉，三轮之后暂停 12 小时——其实 IPv6 一直能用。
+
+v0.5.3 起两族分开判断，用哪一族由 `[egress] family` 决定：
+
+| `family` | 行为 |
+| --- | --- |
+| `"auto"`（默认） | 按检测结果自动选。只有一族通过就只用那一族；两族都通过就两族都用；两族都没通过时用问题较轻的一族（被拦截轻于被当成中国大陆 IP），并按那一族的问题去换 IP |
+| `"ipv6"` | 只用 IPv6：有 IPv6 地址的目标只走 IPv6，IPv6 再慢也不会退回 IPv4 |
+| `"ipv4"` | 只用 IPv4 |
+| `"dual"` | 两族都用、任意一族有问题都换 IP（v0.5.2 及之前的行为） |
+
+选定某一族之后：
+
+- **拨号**：有这一族地址的目标只走这一族，不再和另一族竞速。TCP 和 UDP 的域名目标都是如此。
+- **检测**：只看这一族决定要不要换 IP，候选出口也只要这一族正常就算合格。另一族被拦、被当成中国大陆 IP 都不触发换 IP，也不计入上一节的 12 小时暂停。
+- **只有另一族地址的目标**（比如只用 IPv6 时访问一个只有 IPv4 地址的网站，这样的网站很多）默认仍走另一族，否则它们会全部打不开。`[egress] strict_family = true` 时改为直接拒绝。
+
+`auto` 的几个细节：
+
+- 检测照常每 5 分钟两族都做，结果变了就跟着切换，切换时日志里有一行：
+
+  ```text
+  INFO 出口地址族：有 IPv6 地址的目标只走 IPv6 出口 ipv4="被 Google 当成中国大陆 IP" ipv6="正常"
+  ```
+
+- 启动后隧道一通就做第一次检测（此前固定等 20 秒），新连接会等这次检测出结果再拨号，最多等 5 秒。所以重启后马上发起的连接也走选好的那一族。
+- 选中的那一族某一轮探不出结论（超时之类）时选择不变，20 秒后复查；连续 3 轮都探不出才放弃这一族、恢复两族都用。
+- 换 IP 成功后按新出口的检测结果重新选，新隧道上的第一条连接就走对的那一族。
+- 需要 `[reputation] enabled = true`。关掉检测时 `auto` 等同于 `dual`。
+- 切换只影响新连接，已经建立的连接留在原来的出口上直到结束。
+
+需要知道的几点：
+
+- **域名要交给代理解析。** 客户端自己解析域名、把 IP 直接交给代理时（`socks5://` 而不是 `socks5h://`），走哪一族是客户端给的那个 IP 决定的，代理没法替它选。curl 请用 `socks5h://` 或 `--socks5-hostname`。
+- **选定一族后没有另一族兜底。** 个别网站的 IPv6 地址本身不通，以前会悄悄走 IPv4，在只用 IPv6 的状态下它会连不上。遇到这种情况可以设 `family = "dual"`。
+- 已经知道某台机器的 IPv4 出口有问题，可以直接写 `family = "ipv6"`，不依赖检测。
+- 想确认当前实际走的是哪一族，可以看出口 IP（返回 IPv6 地址就是走了 IPv6）：
+
+  ```bash
+  curl -s -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep '^ip='
+  ```
+
+对应指标：`warp_rust_egress_family_active{family}`（这一族当前是否用于两族地址都有的目标）、`warp_rust_reputation_family_status{family}`（每一族最近一次的判定：0 正常、1 被拦截、2 被当成中国大陆 IP、-1 不知道）、`warp_rust_conns_rejected_family_total`（`strict_family` 拒绝的连接数）。`warp_rust_reputation_flagged` / `warp_rust_reputation_cn_region` 现在反映的是实际在用的那一族。
 
 ## v0.4.1：针对大量连接超时与日志洪水的修复
 
@@ -479,6 +528,7 @@ cargo build --release
 | `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
 | `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL（默认 Google 首页和搜索页）、请求 UA、换 IP 后是否注销旧账户 |
 | `[reputation]` | `detect_cn_region` / `cn_region_give_up_after` / `cn_region_pause` | v0.5.1：出口被 Google 当成中国大陆 IP 时也换 IP。默认开启；连续 3 轮换不到地区正常的出口后暂停 `12h` |
+| `[egress]` | `family` / `strict_family` | v0.5.3：新连接走 IPv4 出口还是 IPv6 出口。`"auto"`（默认，按检测结果自动选）/ `"dual"` / `"ipv6"` / `"ipv4"`；`strict_family = true` 时拒绝只有另一族地址的目标（默认 `false`） |
 | `[dns]` | `mode` / `max_cache_entries` | 宿主/隧道 DNS 选择与有界缓存 |
 | `[recovery]` | `reconnect_after` 等四档 | 触发每一级恢复动作的连续失败次数阈值 |
 | `[metrics]` | `enabled` / `bind` | Prometheus `/metrics` 端点 |
@@ -616,6 +666,9 @@ curl -f http://127.0.0.1:9090/livez
 | `warp_rust_conns_rejected_total` | counter | 所有资源/健康原因的累计拒绝数 |
 | `warp_rust_conns_rejected_tunnel_unhealthy_total` | counter | 隧道不健康时快速拒绝数 |
 | `warp_rust_conns_rejected_dial_pressure_total` | counter | 达到 `max_pending_dials` 后的快速拒绝数 |
+| `warp_rust_conns_rejected_family_total` | counter | v0.5.3：`[egress] strict_family = true` 时，因目标没有选定那一族的地址而拒绝的连接数 |
+| `warp_rust_egress_family_active{family}` | gauge | v0.5.3：`ipv4` / `ipv6` 出口当前是否用于「两族地址都有」的目标（1 = 在用）。`family = "auto"` 时随检测结果变化 |
+| `warp_rust_reputation_family_status{family}` | gauge | v0.5.3：每一族出口最近一次的 Google 检测结果：0 正常、1 被拦截、2 被当成中国大陆 IP、-1 不知道 |
 | `warp_rust_bytes_up_total` / `bytes_down_total` | counter | 上下行累计字节 |
 | `warp_rust_probe_success_total` / `probe_failure_total` | counter | 健康探针成败数 |
 | `warp_rust_dial_attempt_total` / `dial_failure_total` / `dial_timeout_total` | counter | 多候选拨号尝试、失败与整体超时 |
@@ -701,7 +754,7 @@ sudo journalctl -u warp-rust --since '5 min ago' | grep -E 'fallback UDP port|HA
 
 ## 已知限制与注意事项
 
-- **支持 IPv4 与 IPv6 出口（v0.2.0+）。** WARP 给的 `addresses.v6` 会被解析并配置到 netstack；SOCKS5 客户端给 IPv6 目标地址、或 SOCKS5 UDP ATYP=0x04，都能通过 WARP IPv6 出口访问。Domain ATYP 会保留完整 A/AAAA 集合并按 Happy Eyeballs 错峰尝试。
+- **支持 IPv4 与 IPv6 出口（v0.2.0+）。** WARP 给的 `addresses.v6` 会被解析并配置到 netstack；SOCKS5 客户端给 IPv6 目标地址、或 SOCKS5 UDP ATYP=0x04，都能通过 WARP IPv6 出口访问。Domain ATYP 会保留完整 A/AAAA 集合并按 Happy Eyeballs 错峰尝试。v0.5.3 起，`[egress] family` 选定了只用某一族时，有这一族地址的目标只在这一族的地址里错峰尝试。
 - **`DOMAIN` 类型目标地址走宿主机 DNS。** 这样最快、与 `/etc/resolv.conf` 一致，但解析查询本身不走 WARP。如果宿主机上已经有别的 VPN 客户端劫持了 `cloudflare.com` 等常用域名（macOS 上的 1.1.1.1 客户端就会这样），请用 `curl --resolve` 或者直接传 IP 来验证；这是宿主机环境问题，不是代理本身的 bug。开启 `[dns].mode = "tunnel"` 后域名走隧道内 1.1.1.1:53。
 - **SOCKS5 BIND 与 SOCKS5 `FRAG != 0` 不支持。** 这指 SOCKS5 自身的应用层分片字段。隧道
   netstack 已支持有界 IPv4 IP 分片/重组，IPv4 UDP payload 上限为 8164 bytes；smoltcp
@@ -729,6 +782,8 @@ src/
 │   ├── identity_pool.rs     data/identities/ 的 round-robin 轮转
 │   └── persistence.rs       0600 权限的 JSON 原子写
 ├── health.rs                探针循环 → SupervisorEvent
+├── reputation.rs            出口 IP 信誉监测：经隧道探测 Google，IPv4 / IPv6 分开判定
+├── family.rs                出口地址族的选择：新连接走 IPv4 出口还是 IPv6 出口
 ├── supervisor.rs            中央状态机 + 恢复阶梯
 └── metrics.rs               Prometheus exporter + axum /metrics 端点
 

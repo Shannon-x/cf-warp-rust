@@ -14,10 +14,16 @@
 //!   会因为 source/dest family 不匹配失败。
 //! - Domain ATYP 用 Resolver::resolve_dual 双栈解析，v6 优先（若隧道有 v6
 //!   socket），否则回落 v4。
+//!
+//! v0.5.3 起：目标地址还要过一遍出口地址族的选择（`crate::family`），和 TCP
+//! 用的是同一个筛选函数。选定只用某一族时，域名目标解析出的另一族地址不会被
+//! 使用。
 
 use crate::dns::Resolver;
 use crate::error::{Error, Result};
+use crate::family::FamilySelector;
 use crate::metrics::{M_IDLE_TIMEOUT, M_UDP_CLIENT_RX_DROPPED};
+use crate::proxy::tcp::usable_candidates;
 use crate::tunnel::{Tunnel, TunnelUdpHandle};
 use metrics::counter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -89,6 +95,7 @@ pub async fn run_relay(
     relay_bind: UdpSocket,
     tunnel: Arc<Tunnel>,
     resolver: Arc<Resolver>,
+    families: Arc<FamilySelector>,
     allowed_client_ip: IpAddr,
     idle_timeout: Duration,
     parent: CancellationToken,
@@ -173,8 +180,12 @@ pub async fn run_relay(
                     _ = parent.cancelled() => break,
                     packet = c2t_rx.recv() => {
                         let Some(packet) = packet else { break };
-                        match forward_client_to_tunnel(&packet, &pair, &resolver).await {
+                        match forward_client_to_tunnel(&packet, &pair, &resolver, &families).await {
                             Ok(()) => activity.notify_one(),
+                            // strict_family 要求的拒绝：每个报文都会来一次，不值得 warn。
+                            Err(e @ Error::FamilyNotAllowed(_)) => {
+                                debug!(error = %e, "client→tunnel datagram rejected by strict_family")
+                            }
                             Err(e) => warn!(error = %e, "client→tunnel forward failed"),
                         }
                     }
@@ -328,23 +339,30 @@ async fn forward_client_to_tunnel(
     packet: &[u8],
     pair: &TunnelUdpPair,
     resolver: &Resolver,
+    families: &FamilySelector,
 ) -> Result<()> {
     let parsed = parse_socks5_udp_header(packet)?;
-    let dest: SocketAddr = match parsed.target {
-        UdpTarget::V4(sa) => SocketAddr::V4(sa),
-        UdpTarget::V6(sa) => SocketAddr::V6(sa),
-        UdpTarget::Domain(host, port) => {
-            // 双栈解析 → 候选列表 v6 优先；UDP 无握手，挑第一个可达 family
-            let candidates = resolver.resolve_dual(&host, port).await?;
-            // 优先匹配 tunnel 实际支持的 family
-            let has_v6 = pair.v6.is_some();
-            candidates
-                .into_iter()
-                .find(|c| if has_v6 { true } else { c.is_ipv4() })
-                .ok_or_else(|| Error::other(format!("no usable family for {host}")))?
-        }
+    let candidates = match parsed.target {
+        UdpTarget::V4(sa) => vec![SocketAddr::V4(sa)],
+        UdpTarget::V6(sa) => vec![SocketAddr::V6(sa)],
+        // 双栈解析 → 候选列表 v6 优先
+        UdpTarget::Domain(host, port) => resolver.resolve_dual(&host, port).await?,
     };
+    let dest = udp_destination(candidates, pair.v6.is_some(), families)?;
     pair.send_to(parsed.payload, dest).await
+}
+
+/// UDP 无握手，没法像 TCP 那样逐个候选去试：按隧道支持的地址族和出口地址族的
+/// 选择筛过之后，取第一个。
+fn udp_destination(
+    candidates: Vec<SocketAddr>,
+    tunnel_has_ipv6: bool,
+    families: &FamilySelector,
+) -> Result<SocketAddr> {
+    usable_candidates(candidates, tunnel_has_ipv6, families, 1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::other("no usable address family for UDP target"))
 }
 
 enum UdpTarget {
@@ -446,5 +464,62 @@ fn wrap_socks5_udp(out: &mut Vec<u8>, src: SocketAddr, payload: &[u8]) {
             out.extend_from_slice(&sa.port().to_be_bytes());
             out.extend_from_slice(payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EgressConfig, FamilyMode};
+
+    fn families(family: FamilyMode, strict_family: bool) -> FamilySelector {
+        FamilySelector::new(
+            &EgressConfig {
+                family,
+                strict_family,
+            },
+            true,
+        )
+    }
+
+    fn addrs(list: &[&str]) -> Vec<SocketAddr> {
+        list.iter().map(|addr| addr.parse().unwrap()).collect()
+    }
+
+    const V4: &str = "192.0.2.1:443";
+    const V6: &str = "[2001:db8::1]:443";
+
+    /// 域名目标：解析结果 v6 在前。两族都用时取 v6（隧道有 v6 的话），和以前一样。
+    #[test]
+    fn domain_targets_prefer_ipv6_when_both_families_are_used() {
+        let dual = families(FamilyMode::Dual, false);
+        let v6: SocketAddr = V6.parse().unwrap();
+        let v4: SocketAddr = V4.parse().unwrap();
+        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &dual).unwrap(), v6);
+        assert_eq!(udp_destination(addrs(&[V6, V4]), false, &dual).unwrap(), v4);
+        assert!(udp_destination(addrs(&[V6]), false, &dual).is_err());
+    }
+
+    #[test]
+    fn domain_targets_follow_the_chosen_family() {
+        let v6: SocketAddr = V6.parse().unwrap();
+        let v4: SocketAddr = V4.parse().unwrap();
+        let ipv4 = families(FamilyMode::Ipv4, false);
+        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &ipv4).unwrap(), v4);
+        let ipv6 = families(FamilyMode::Ipv6, false);
+        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &ipv6).unwrap(), v6);
+    }
+
+    /// 客户端直接给 IP 的目标没得选：默认照发，严格模式才拒绝另一族。
+    #[test]
+    fn literal_targets_of_the_other_family() {
+        let v4: SocketAddr = V4.parse().unwrap();
+        let lenient = families(FamilyMode::Ipv6, false);
+        assert_eq!(udp_destination(vec![v4], true, &lenient).unwrap(), v4);
+        let strict = families(FamilyMode::Ipv6, true);
+        assert!(matches!(
+            udp_destination(vec![v4], true, &strict),
+            Err(Error::FamilyNotAllowed("IPv6"))
+        ));
     }
 }
