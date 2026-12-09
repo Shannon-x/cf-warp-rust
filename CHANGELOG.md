@@ -3,6 +3,59 @@
 本项目的所有重要变更记录于此。版本遵循语义化版本（SemVer）。
 日期格式为 `YYYY-MM-DD`。
 
+## [0.5.2] - 2026-12-09
+
+### 修复：并发上限留空、buffer 不是默认值时拒绝启动
+
+`max_concurrent_connections` 留空时按物理内存自动推算，但推算用的是**默认的**
+buffer 尺寸（128KiB / 32KiB，每连接 320KiB），而启动时的内存护栏按配置里**实际的**
+buffer 验。配置里把 buffer 写成 256KiB / 64KiB（仓库里的示例配置长期就是这么写
+的）时，每连接实际占 640KiB，自动算出来的并发数乘上去正好是物理内存的 100%，
+被护栏以「极可能 OOM」拒绝启动。约 13 GiB 以下的机器都会中，只能靠在配置里写死
+并发上限绕过去。
+
+- 自动推算改为按**实际配置的** buffer 尺寸，内存护栏和自动推算共用同一个计算
+  口径。
+- 自动算出来的值连同建连阶段的 buffer 一起不超过物理内存的 75%（护栏是 80%）：
+  任何内存规模、任何 buffer 组合下都能启动。代价是小内存机器上自动并发会低于
+  历史下限 1024——例如 512 MiB、默认 buffer 时是 819；此前这种机器用默认配置同样
+  会被拒绝启动。
+- 极小内存的机器上自动并发低于默认的建连上限（512）时，没写 `max_pending_dials`
+  的话它跟着收紧。
+- 显式写了 `max_concurrent_connections` 的配置不受影响，原样采用。升级后可以把
+  为了绕过这个问题而写死的那一行删掉。
+- 默认 buffer 下的自动并发不变（1 GiB → 1638，2 GiB → 3276，4 GiB → 6553 …）。
+
+### 调整：示例配置与脚本和默认值对齐
+
+`config.toml.example`、`config.toml.docker.example` 以及 `scripts/run-binary.sh`、
+`scripts/run-docker.sh`、`scripts/quickstart.sh` 生成的配置还停留在 v0.4.7 之前的
+内存模型（`tcp_buffer_size = 262144`、`relay_buffer_size = 65536`、
+`max_concurrent_connections = 1024`、`max_pending_dials = 128`、
+`connect_timeout = "12s"`），写死的 1024 在 MemTotal 不到 880 MiB 的机器上同样会
+被内存护栏拒绝。现在与程序默认值、`install.sh` 生成的配置一致：`131072` /
+`32768` / 并发留空自适应 / `512` / `8s`。已有的配置文件不会被改动。
+
+### 调整：信誉监测默认同时探测 Google 首页
+
+此前只探搜索页（`/search`）。Google 对首页和搜索页的拦截是分开判断的：线上出现
+过首页要求人机验证而搜索页照常返回结果的情况，程序因此没有换 IP。
+
+- `[reputation] urls` 的默认值改为首页加搜索页：
+  `["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en"]`。
+  任意一个地址在任意一个地址族上被拦截都算被标记；首页同样参与「被当成中国大陆
+  IP」的判定。
+- 每轮探测因此从 2 个请求变为 4 个（两个地址 × IPv4 / IPv6），间隔仍是 5 分钟。
+- 日志里的探测目标带上了路径（`www.google.com/ (IPv4)`、
+  `www.google.com/search (IPv6)`），能看出是哪一个地址出了问题。
+
+### 升级注意
+
+- 配置文件里**显式写了** `[reputation] urls` 的（照抄过旧示例配置就是），升级后
+  不会自动加上首页，需要自己把 `"https://www.google.com/"` 加进去，或者删掉这
+  一行用默认值。
+- 其余无需改配置。
+
 ## [0.5.1] - 2026-12-09
 
 ### 新增：出口 IP 被 Google 当成中国大陆 IP 时自动换 IP

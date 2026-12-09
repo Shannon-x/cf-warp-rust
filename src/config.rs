@@ -165,7 +165,7 @@ fn default_mtu() -> u16 {
 /// 每条已建立连接实打实占用 `2×tcp_buffer_size + 2×relay_buffer_size`
 /// （smoltcp 的 buffer 是 socket 创建时预分配、不按需增长），默认配置下是
 /// 320KiB。这里按「连接缓冲不超过物理内存 50%」推算，留一半给页缓存、
-/// 其它服务和突发：
+/// 其它服务和突发。默认 buffer 下：
 ///
 /// | 物理内存 | 默认并发 |
 /// |---|---|
@@ -181,14 +181,84 @@ fn default_mtu() -> u16 {
 ///
 /// 读不到 `/proc/meminfo`（非 Linux）时回退到保守的 2048——宁可少也不要在
 /// 未知环境上把内存吃光。
+///
+/// 这个函数只给 `Default` / serde 用，按**默认** buffer 尺寸计算。配置文件改了
+/// buffer 而没写并发上限时，[`Config::load`] 会按实际 buffer 重算，见
+/// [`adaptive_max_concurrent_connections`]。
 pub fn default_max_concurrent_connections() -> usize {
-    const PER_CONN_BYTES: usize = 2 * DEFAULT_TCP_BUFFER_BYTES + 2 * DEFAULT_RELAY_BUFFER_BYTES;
+    adaptive_max_concurrent_connections(
+        DEFAULT_TCP_BUFFER_BYTES,
+        DEFAULT_RELAY_BUFFER_BYTES,
+        default_max_pending_dials(),
+        default_max_parallel_dials(),
+        total_system_memory_bytes(),
+    )
+}
+
+/// 满并发时连接缓冲实打实要占的内存：已建立连接的 TCP + relay buffer，加上建连
+/// 阶段 Happy Eyeballs 多出来的那些候选 socket。内存护栏和自适应并发都按它算，
+/// 两边必须是同一个口径。
+fn connection_buffer_bytes(
+    tcp_buffer_size: usize,
+    relay_buffer_size: usize,
+    max_concurrent_connections: usize,
+    max_pending_dials: usize,
+    max_parallel_dials: usize,
+) -> usize {
+    let established = tcp_buffer_size
+        .saturating_mul(2)
+        .saturating_add(relay_buffer_size.saturating_mul(2))
+        .saturating_mul(max_concurrent_connections);
+    let extra_dials = tcp_buffer_size
+        .saturating_mul(2)
+        .saturating_mul(max_parallel_dials.saturating_sub(1))
+        .saturating_mul(max_pending_dials);
+    established.saturating_add(extra_dials)
+}
+
+/// 内存护栏：连接缓冲达到物理内存的这个比例就拒绝启动。
+const MEMORY_GUARD_REFUSE_PERCENT: usize = 80;
+/// 自适应并发的硬顶：连接缓冲最多占物理内存的这个比例，离护栏留出余量。
+const ADAPTIVE_MEMORY_CAP_PERCENT: usize = 75;
+
+/// 按**实际配置的** buffer 尺寸推算并发上限。
+///
+/// v0.5.1 及之前只按默认的 128KiB / 32KiB 推算。配置里把 buffer 写成 256KiB /
+/// 64KiB（示例配置长期就是这么写的）而没写并发上限时，推算出来的并发数按实际
+/// buffer 一乘就是物理内存的 100%，被内存护栏拒绝启动。
+///
+/// 规则：
+/// - 目标是已建立连接的缓冲占物理内存的一半；
+/// - 不低于历史默认 1024；
+/// - 但连同建连阶段的 buffer 一起不超过物理内存的 75%——**自动算出来的值
+///   永远过得了内存护栏**，小内存机器宁可少接几条连接也要能启动；
+/// - 不超过配置层上限 16384。
+pub(crate) fn adaptive_max_concurrent_connections(
+    tcp_buffer_size: usize,
+    relay_buffer_size: usize,
+    max_pending_dials: usize,
+    max_parallel_dials: usize,
+    total_memory_bytes: Option<usize>,
+) -> usize {
     const FLOOR: usize = 1024;
     const CEILING: usize = 16_384;
-    match total_system_memory_bytes() {
-        Some(total) => ((total / 2) / PER_CONN_BYTES).clamp(FLOOR, CEILING),
-        None => 2048,
-    }
+    let Some(total) = total_memory_bytes else {
+        return 2048;
+    };
+    let per_conn = connection_buffer_bytes(tcp_buffer_size, relay_buffer_size, 1, 0, 1).max(1);
+    let dial_overhead = connection_buffer_bytes(
+        tcp_buffer_size,
+        relay_buffer_size,
+        0,
+        max_pending_dials,
+        max_parallel_dials,
+    );
+    let target = (total / 2) / per_conn;
+    let fits = (total / 100)
+        .saturating_mul(ADAPTIVE_MEMORY_CAP_PERCENT)
+        .saturating_sub(dial_overhead)
+        / per_conn;
+    target.max(FLOOR).min(fits).clamp(1, CEILING)
 }
 
 fn total_system_memory_bytes() -> Option<usize> {
@@ -320,7 +390,7 @@ pub struct ReputationConfig {
     pub timeout: Duration,
     /// 探测用的 URL，必须是 `https://`。`{q}` 会被替换成一个随机的常见搜索词。
     /// 任意一个 URL 在任意一个地址族（IPv4 / IPv6 出口各探一次）上被拦截，
-    /// 都算这个出口被标记。
+    /// 都算这个出口被标记。默认探 Google 首页和搜索页。
     #[serde(default = "default_reputation_urls")]
     pub urls: Vec<String>,
     /// 探测请求使用的 User-Agent。
@@ -382,8 +452,13 @@ fn default_reputation_timeout() -> Duration {
     Duration::from_secs(10)
 }
 
+/// 首页和搜索页都探。Google 对两者的拦截是分开判断的：实际出现过首页要求人机
+/// 验证而搜索页照常返回结果的情况，只探搜索页就发现不了（v0.5.2 起加上首页）。
 fn default_reputation_urls() -> Vec<String> {
-    vec!["https://www.google.com/search?q={q}&hl=en".to_owned()]
+    vec![
+        "https://www.google.com/".to_owned(),
+        "https://www.google.com/search?q={q}&hl=en".to_owned(),
+    ]
 }
 
 fn default_reputation_user_agent() -> String {
@@ -643,15 +718,104 @@ impl Config {
     ///   3) main.rs / config_watch.rs 里原本就是 `?` 立刻转 crate Error，所以
     ///      caller 端零改动、行为不变。
     pub fn load(path: Option<&Path>) -> crate::error::Result<Self> {
-        let mut fig = Figment::from(Serialized::defaults(Config::default()));
+        let mut user = Figment::new();
         if let Some(p) = path {
             if p.exists() {
-                fig = fig.merge(Toml::file(p));
+                user = user.merge(Toml::file(p));
             }
         }
-        Ok(fig
-            .merge(Env::prefixed("WARP_RUST_").split("__"))
-            .extract()?)
+        let user = user.merge(Env::prefixed("WARP_RUST_").split("__"));
+        Self::from_user_sources(user, total_system_memory_bytes())
+    }
+
+    /// 把用户提供的配置（文件 + 环境变量）叠到默认值上，并补全「留空 = 自适应」
+    /// 的字段。物理内存作为参数注入，便于单测覆盖各种内存规模。
+    fn from_user_sources(
+        user: Figment,
+        total_memory_bytes: Option<usize>,
+    ) -> crate::error::Result<Self> {
+        let mut cfg: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(&user)
+            .extract()?;
+        // 默认值层里的并发上限是按默认 buffer 算的。用户没写这一项时，必须按
+        // 他实际配置的 buffer 重算，否则算出来的值过不了内存护栏。
+        if user
+            .find_value("limits.max_concurrent_connections")
+            .is_err()
+        {
+            cfg.limits.max_concurrent_connections = adaptive_max_concurrent_connections(
+                cfg.warp.tcp_buffer_size,
+                cfg.limits.relay_buffer_size,
+                cfg.limits.max_pending_dials,
+                cfg.limits.max_parallel_dials,
+                total_memory_bytes,
+            );
+            // 极小内存的机器上自动并发可能低于默认的建连上限；建连上限也没写时
+            // 跟着收紧，而不是让两个都没人写过的默认值互相校验不过。
+            if user.find_value("limits.max_pending_dials").is_err() {
+                cfg.limits.max_pending_dials = cfg
+                    .limits
+                    .max_pending_dials
+                    .min(cfg.limits.max_concurrent_connections);
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// 内存护栏：满并发时的连接缓冲与物理内存比对。物理内存作为参数注入，便于
+    /// 单测覆盖各种内存规模。
+    fn check_memory_guard(&self, total_memory_bytes: Option<usize>) -> Result<(), String> {
+        let capacity = self.connection_buffer_bytes();
+        // 与本机物理内存比对，而不是只跟一个写死的 2GiB 比。
+        //
+        // 这些 buffer 不是「按需增长」：smoltcp 的 SocketBuffer 在 socket 创建时就
+        // `vec![0u8; N]` 预分配，relay 每条连接也各分配上下行两块。所以满并发时
+        // capacity 是实打实要占的物理内存，配错了直接 OOM 而不是变慢。
+        match total_memory_bytes {
+            Some(total) => {
+                let ratio = capacity as f64 / total as f64;
+                if ratio >= MEMORY_GUARD_REFUSE_PERCENT as f64 / 100.0 {
+                    return Err(format!(
+                        "[limits] 满并发时连接缓冲约需 {:.1} GiB，达到本机内存 {:.1} GiB 的 {:.0}%，\
+                         启动后极可能 OOM。请删掉 max_concurrent_connections 这一行\
+                         （留空时按内存和实际 buffer 自动推算）或把它调低，或减小 \
+                         [warp] tcp_buffer_size / [limits] relay_buffer_size。\
+                         参考：每条连接占用 = 2×tcp_buffer_size + 2×relay_buffer_size",
+                        capacity as f64 / 1073741824.0,
+                        total as f64 / 1073741824.0,
+                        ratio * 100.0
+                    ));
+                }
+                if ratio >= 0.5 {
+                    tracing::warn!(
+                        estimated_capacity_bytes = capacity,
+                        total_memory_bytes = total,
+                        percent = format!("{:.0}%", ratio * 100.0),
+                        "满并发时连接缓冲将占用超过一半物理内存；请确认这是有意为之"
+                    );
+                }
+            }
+            None => {
+                if capacity > 2 * 1024 * 1024 * 1024usize {
+                    tracing::warn!(
+                        estimated_capacity_bytes = capacity,
+                        "配置的理论连接缓冲容量超过 2GiB；请调低 tcp_buffer_size、relay_buffer_size 或并发上限"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 满并发时连接缓冲要占的内存（字节）。
+    fn connection_buffer_bytes(&self) -> usize {
+        connection_buffer_bytes(
+            self.warp.tcp_buffer_size,
+            self.limits.relay_buffer_size,
+            self.limits.max_concurrent_connections,
+            self.limits.max_pending_dials,
+            self.limits.max_parallel_dials,
+        )
     }
 
     /// 启动前安全校验：拒绝公网（非 loopback）+ 无鉴权组合。
@@ -904,56 +1068,7 @@ impl Config {
         if self.dns.mode == DnsMode::Tunnel && self.dns.servers.is_empty() {
             return Err("[dns] mode=tunnel 时 servers 不能为空".into());
         }
-        let established_capacity = self
-            .warp
-            .tcp_buffer_size
-            .saturating_mul(2)
-            .saturating_add(self.limits.relay_buffer_size.saturating_mul(2))
-            .saturating_mul(self.limits.max_concurrent_connections);
-        let extra_dial_capacity = self
-            .warp
-            .tcp_buffer_size
-            .saturating_mul(2)
-            .saturating_mul(self.limits.max_parallel_dials.saturating_sub(1))
-            .saturating_mul(self.limits.max_pending_dials);
-        let capacity = established_capacity.saturating_add(extra_dial_capacity);
-        // 与本机物理内存比对，而不是只跟一个写死的 2GiB 比。
-        //
-        // 这些 buffer 不是「按需增长」：smoltcp 的 SocketBuffer 在 socket 创建时就
-        // `vec![0u8; N]` 预分配，relay 每条连接也各分配上下行两块。所以满并发时
-        // capacity 是实打实要占的物理内存，配错了直接 OOM 而不是变慢。
-        match total_system_memory_bytes() {
-            Some(total) => {
-                let ratio = capacity as f64 / total as f64;
-                if ratio >= 0.8 {
-                    return Err(format!(
-                        "[limits] 满并发时连接缓冲约需 {:.1} GiB，达到本机内存 {:.1} GiB 的 {:.0}%，\
-                         启动后极可能 OOM。请调低 max_concurrent_connections，或减小 \
-                         [warp] tcp_buffer_size / [limits] relay_buffer_size。\
-                         参考：每条连接占用 = 2×tcp_buffer_size + 2×relay_buffer_size",
-                        capacity as f64 / 1073741824.0,
-                        total as f64 / 1073741824.0,
-                        ratio * 100.0
-                    ));
-                }
-                if ratio >= 0.5 {
-                    tracing::warn!(
-                        estimated_capacity_bytes = capacity,
-                        total_memory_bytes = total,
-                        percent = format!("{:.0}%", ratio * 100.0),
-                        "满并发时连接缓冲将占用超过一半物理内存；请确认这是有意为之"
-                    );
-                }
-            }
-            None => {
-                if capacity > 2 * 1024 * 1024 * 1024usize {
-                    tracing::warn!(
-                        estimated_capacity_bytes = capacity,
-                        "配置的理论连接缓冲容量超过 2GiB；请调低 tcp_buffer_size、relay_buffer_size 或并发上限"
-                    );
-                }
-            }
-        }
+        self.check_memory_guard(total_system_memory_bytes())?;
         // 鉴权字段健全性
         if let Some(auth) = &self.server.auth {
             if auth.username.is_empty() || auth.password.is_empty() {
@@ -1137,7 +1252,10 @@ mod adaptive_concurrency_tests {
             (1..=16_384).contains(&value),
             "自适应默认值 {value} 落在 validate 的 1..=16384 之外"
         );
-        assert!(value >= 1024, "不应弱于历史默认 1024，实际 {value}");
+        // 历史下限 1024 只在内存放得下时才适用（v0.5.2 起小内存机器按 75% 封顶）。
+        if total_system_memory_bytes().is_some_and(|total| total >= 1024 * 1024 * 1024) {
+            assert!(value >= 1024, "不应弱于历史默认 1024，实际 {value}");
+        }
     }
 
     /// 默认配置在**任何**内存规模下都必须能通过 validate。
@@ -1166,6 +1284,182 @@ mod adaptive_concurrency_tests {
                 cfg.limits.max_concurrent_connections
             );
         }
+    }
+
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    /// 各种内存规模：256 MiB 的小鸡到 64 GiB 的大机器，外加「1 GiB」VPS 实际
+    /// 报出来的 MemTotal（比标称少几十 MiB）。
+    const MEMORY_SIZES: [usize; 10] = [
+        256 * MIB,
+        512 * MIB,
+        768 * MIB,
+        961 * MIB,
+        GIB,
+        2 * GIB,
+        4 * GIB,
+        8 * GIB,
+        16 * GIB,
+        64 * GIB,
+    ];
+
+    fn load_with(toml: &str, total_memory_bytes: usize) -> Config {
+        Config::from_user_sources(
+            Figment::new().merge(Toml::string(toml)),
+            Some(total_memory_bytes),
+        )
+        .expect("config must parse")
+    }
+
+    /// v0.5.2 修的那个问题：配置里把 buffer 写成 256KiB / 64KiB（示例配置长期就是
+    /// 这么写的）而没写并发上限，自动并发却按默认的 128KiB / 32KiB 算，乘上实际
+    /// buffer 就是物理内存的 100%，被内存护栏拒绝启动。
+    #[test]
+    fn automatic_limit_follows_the_configured_buffer_sizes() {
+        let toml = r#"
+            [warp]
+            tcp_buffer_size = 262144
+            [limits]
+            relay_buffer_size = 65536
+        "#;
+        for total in MEMORY_SIZES {
+            let cfg = load_with(toml, total);
+            assert_eq!(cfg.warp.tcp_buffer_size, 262_144);
+            cfg.check_memory_guard(Some(total)).unwrap_or_else(|e| {
+                panic!(
+                    "{} MiB：自动并发 {} 被内存护栏拒绝：{e}",
+                    total / MIB,
+                    cfg.limits.max_concurrent_connections
+                )
+            });
+            assert!(
+                cfg.limits.max_pending_dials <= cfg.limits.max_concurrent_connections,
+                "{} MiB：建连上限 {} 超过了并发上限 {}",
+                total / MIB,
+                cfg.limits.max_pending_dials,
+                cfg.limits.max_concurrent_connections
+            );
+        }
+
+        // 之前的算法在同一份配置上给出的值：按默认 buffer 算，护栏按实际 buffer 验。
+        let mut old = load_with(toml, 2 * GIB);
+        old.limits.max_concurrent_connections = adaptive_max_concurrent_connections(
+            DEFAULT_TCP_BUFFER_BYTES,
+            DEFAULT_RELAY_BUFFER_BYTES,
+            old.limits.max_pending_dials,
+            old.limits.max_parallel_dials,
+            Some(2 * GIB),
+        );
+        assert_eq!(old.limits.max_concurrent_connections, 3276);
+        let err = old.check_memory_guard(Some(2 * GIB)).unwrap_err();
+        assert!(err.contains("OOM"), "{err}");
+
+        // 现在的值：2 GiB、每连接 640KiB → 一半内存能放 1638 条。
+        assert_eq!(
+            load_with(toml, 2 * GIB).limits.max_concurrent_connections,
+            1638
+        );
+    }
+
+    /// 任何 buffer 组合、任何内存规模下，自动算出来的并发上限都过得了内存护栏。
+    #[test]
+    fn automatic_limit_always_passes_the_memory_guard() {
+        for tcp in [65_535usize, 131_072, 262_144, 1_048_576] {
+            for relay in [4096usize, 32_768, 65_536, 262_144] {
+                for pending in ["", "max_pending_dials = 128", "max_pending_dials = 512"] {
+                    let toml = format!(
+                        "[warp]\ntcp_buffer_size = {tcp}\n[limits]\nrelay_buffer_size = {relay}\n{pending}\n"
+                    );
+                    for total in MEMORY_SIZES {
+                        let cfg = load_with(&toml, total);
+                        let limit = cfg.limits.max_concurrent_connections;
+                        assert!((1..=16_384).contains(&limit), "{toml} @ {total}: {limit}");
+                        // 建连阶段的 buffer 自己就超过内存的情况救不了（那是用户
+                        // 显式写的 max_pending_dials 太大），其余必须通过。
+                        let dial_only = connection_buffer_bytes(
+                            tcp,
+                            relay,
+                            1,
+                            cfg.limits.max_pending_dials,
+                            cfg.limits.max_parallel_dials,
+                        );
+                        if dial_only * 100 >= total * ADAPTIVE_MEMORY_CAP_PERCENT {
+                            continue;
+                        }
+                        cfg.check_memory_guard(Some(total)).unwrap_or_else(|e| {
+                            panic!(
+                                "tcp={tcp} relay={relay} {pending:?} @ {} MiB：自动并发 {limit} 被拒：{e}",
+                                total / MIB
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 默认 buffer 下的自动并发与文档里的表一致；小内存机器不再被自己的默认值
+    /// 挡在门外。
+    #[test]
+    fn automatic_limit_with_default_buffers() {
+        let limit = |total| load_with("", total).limits.max_concurrent_connections;
+        assert_eq!(limit(GIB), 1638);
+        assert_eq!(limit(2 * GIB), 3276);
+        assert_eq!(limit(4 * GIB), 6553);
+        assert_eq!(limit(8 * GIB), 13_107);
+        assert_eq!(limit(16 * GIB), 16_384);
+        assert_eq!(limit(64 * GIB), 16_384);
+
+        // 512 MiB：历史下限 1024 加上建连阶段的 buffer 是内存的 87.5%，此前会被
+        // 护栏拒绝启动；现在按 75% 封顶。
+        let small = load_with("", 512 * MIB);
+        assert_eq!(small.limits.max_concurrent_connections, 819);
+        assert!(small.check_memory_guard(Some(512 * MIB)).is_ok());
+
+        // 256 MiB：并发上限低于默认的建连上限时，建连上限跟着收紧。
+        let tiny = load_with("", 256 * MIB);
+        assert!(tiny.limits.max_concurrent_connections < 512);
+        assert_eq!(
+            tiny.limits.max_pending_dials,
+            tiny.limits.max_concurrent_connections
+        );
+        assert!(tiny.check_memory_guard(Some(256 * MIB)).is_ok());
+
+        // 读不到物理内存：保守的固定值。
+        let unknown = Config::from_user_sources(Figment::new(), None).unwrap();
+        assert_eq!(unknown.limits.max_concurrent_connections, 2048);
+    }
+
+    /// 用户显式写了并发上限就原样采用（哪怕会被护栏拒绝）——只有留空才自动算。
+    #[test]
+    fn explicit_limit_is_never_overridden() {
+        let toml = r#"
+            [warp]
+            tcp_buffer_size = 262144
+            [limits]
+            max_concurrent_connections = 5000
+            relay_buffer_size = 65536
+        "#;
+        let cfg = load_with(toml, GIB);
+        assert_eq!(cfg.limits.max_concurrent_connections, 5000);
+        assert!(cfg.check_memory_guard(Some(GIB)).is_err());
+        assert!(cfg.check_memory_guard(Some(16 * GIB)).is_ok());
+
+        // 环境变量之类的其他来源同样算显式设置。
+        let cfg = Config::from_user_sources(
+            Figment::new().merge(Serialized::default(
+                "limits.max_concurrent_connections",
+                1500usize,
+            )),
+            Some(64 * GIB),
+        )
+        .unwrap();
+        assert_eq!(cfg.limits.max_concurrent_connections, 1500);
+
+        // 显式写的建连上限不会被悄悄改小：与并发上限冲突时交给校验报错。
+        let cfg = load_with("[limits]\nmax_pending_dials = 512\n", 256 * MIB);
+        assert_eq!(cfg.limits.max_pending_dials, 512);
     }
 
     /// 推算用的每连接尺寸必须与实际默认 buffer 一致，否则自适应算出来的
@@ -1224,18 +1518,46 @@ mod adaptive_concurrency_tests {
             ("config.toml.example", false),
             ("config.toml.docker.example", true),
         ] {
-            let cfg: Config = Figment::from(Serialized::defaults(Config::default()))
-                .merge(Toml::file(path))
-                .extract()
-                .unwrap_or_else(|e| panic!("{path} failed to parse: {e}"));
-            // 示例里写死的并发数在小内存 CI 机器上可能触发内存护栏，这里只关心
-            // 新增字段的解析与校验。
-            let mut cfg = cfg;
-            cfg.limits = LimitsConfig::default();
+            // 照抄示例的配置必须在任何内存规模的机器上都能启动：此前示例把 buffer
+            // 写成 256KiB、并发写死 1024，小内存机器会被内存护栏拒绝。
+            for total in MEMORY_SIZES {
+                let cfg =
+                    Config::from_user_sources(Figment::new().merge(Toml::file(path)), Some(total))
+                        .unwrap_or_else(|e| panic!("{path} failed to parse: {e}"));
+                cfg.check_memory_guard(Some(total)).unwrap_or_else(|e| {
+                    panic!("{path} 在 {} MiB 的机器上被内存护栏拒绝：{e}", total / MIB)
+                });
+            }
+            let cfg = Config::from_user_sources(
+                Figment::new().merge(Toml::file(path)),
+                total_system_memory_bytes(),
+            )
+            .unwrap_or_else(|e| panic!("{path} failed to parse: {e}"));
             cfg.validate_with(container, container)
                 .unwrap_or_else(|e| panic!("{path} failed validation: {e}"));
+            // 示例里写出来的值就是默认值：用户照抄示例不应改变内存模型。
+            let limits = LimitsConfig::default();
+            assert_eq!(
+                (
+                    cfg.warp.tcp_buffer_size,
+                    cfg.limits.relay_buffer_size,
+                    cfg.limits.max_pending_dials,
+                    cfg.limits.connect_timeout,
+                ),
+                (
+                    DEFAULT_TCP_BUFFER_BYTES,
+                    DEFAULT_RELAY_BUFFER_BYTES,
+                    limits.max_pending_dials,
+                    limits.connect_timeout,
+                ),
+                "{path}"
+            );
             assert!(cfg.reputation.enabled, "{path}");
-            assert_eq!(cfg.reputation.urls.len(), 1, "{path}");
+            assert_eq!(
+                cfg.reputation.urls,
+                ReputationConfig::default().urls,
+                "{path}：示例里的探测 URL 应与默认值一致"
+            );
             // 示例里写出来的值就是默认值：用户照抄示例不应改变行为。
             let defaults = ReputationConfig::default();
             assert_eq!(
@@ -1251,6 +1573,30 @@ mod adaptive_concurrency_tests {
                 ),
                 "{path}"
             );
+        }
+    }
+
+    /// 仓库里的示例配置和会生成配置文件的脚本都不写死并发上限：写死的值不会随
+    /// 机器内存和 buffer 配置变化，小内存机器上会被内存护栏拒绝启动。
+    #[test]
+    fn shipped_configs_leave_the_concurrency_limit_automatic() {
+        for path in [
+            "config.toml.example",
+            "config.toml.docker.example",
+            "install.sh",
+            "scripts/run-binary.sh",
+            "scripts/run-docker.sh",
+            "scripts/quickstart.sh",
+        ] {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+            for (index, line) in text.lines().enumerate() {
+                assert!(
+                    !line.trim_start().starts_with("max_concurrent_connections"),
+                    "{path}:{} 写死了并发上限：{line}",
+                    index + 1
+                );
+            }
         }
     }
 

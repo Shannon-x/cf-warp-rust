@@ -38,7 +38,7 @@
 
 Google 会把部分 WARP 出口 IP 判为「异常流量」，访问时弹出人机验证。v0.5.0 起默认开启自动处理：
 
-1. 每 5 分钟经隧道向 Google 发一次搜索请求（IPv4、IPv6 出口各一次）。被 `302` 到 `/sorry/…` 或返回 `429` 即为被标记；连不上、超时等情况不算。
+1. 每 5 分钟经隧道向 Google 首页和搜索页各发一次请求（IPv4、IPv6 出口各一次）。任意一个被 `302` 到 `/sorry/…` 或返回 `429` 即为被标记；连不上、超时等情况不算。v0.5.2 起默认加上了首页：Google 对首页和搜索页的拦截是分开判断的，出现过首页要求人机验证而搜索页正常的情况。配置文件里显式写了 `[reputation] urls` 的，需要自己把 `"https://www.google.com/"` 加进去。
 2. 连续 2 次被标记后，注册一个新的 WARP 账户（新账户通常会分到不同的出口 IP）。`data/identities/` 里有预注册账户时优先用它们。
 3. 新账户的隧道先在旁路建好，并经它再探测一次 Google。干净才切换；不干净就注销这个候选账户再换下一个，每轮最多 4 个。
 4. 切换后新连接走新隧道，旧隧道保留 5 分钟让在途连接结束，随后注销旧账户。
@@ -65,7 +65,7 @@ INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到
 
 Google 自己的 IP 定位库有时会把海外的 WARP 出口 IP 归到中国大陆（俗称「送中」）：搜索被引到 `google.com.hk`，Gemini、YouTube Premium 等按地区开放的服务不可用。这种情况不弹人机验证，上面的检测发现不了，v0.5.1 起一并处理：
 
-- **判定**：用的还是上面那一个探测请求，不增加请求量。`www.google.com` 返回 `302`，且跳转目标的主机名是 `google.com.hk` / `google.cn`，或跳转地址里带 `pref=hkredirect`，即判为被当成中国大陆 IP。其他国家和地区的域名跳转不算。
+- **判定**：用的还是上面那些探测请求，不增加请求量。`www.google.com` 返回 `302`，且跳转目标的主机名是 `google.com.hk` / `google.cn`，或跳转地址里带 `pref=hkredirect`，即判为被当成中国大陆 IP。其他国家和地区的域名跳转不算。
 - **处理**：与人机验证相同。连续 2 次确认后注册新账户，新出口既没被标记、地区也正常才切换。IPv4、IPv6 出口任意一个被当成中国大陆 IP 都会触发。
 - **止损**：换 IP 对这种情况不一定有用。Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都是同一类地址。所以连续 3 轮（`cn_region_give_up_after`）都换不到地区正常的出口后，程序暂停因地区换 IP 12 小时（`cn_region_pause`），期满再试一轮。暂停期间检测照常进行；人机验证触发的换 IP 也照常进行，只是不再要求新出口的地区正常。
 - 不需要这项检测：`[reputation] detect_cn_region = false`。
@@ -73,7 +73,7 @@ Google 自己的 IP 定位库有时会把海外的 WARP 出口 IP 归到中国�
 日志里会看到类似：
 
 ```text
-WARN Google 把当前出口 IP 当成中国大陆 IP，申请更换出口 IP reason="www.google.com (IPv6): HTTP 302 跳转到 https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect…"
+WARN Google 把当前出口 IP 当成中国大陆 IP，申请更换出口 IP reason="www.google.com/ (IPv6): HTTP 302 跳转到 https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect…"
 INFO 出口 IP 被 Google 当成中国大陆 IP，开始更换出口 IP
 WARN 连续多轮换到的出口仍被 Google 当成中国大陆 IP，暂停因地区换 IP。… rounds=3 pause=43200s
 ```
@@ -147,7 +147,10 @@ curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts
 ### 默认值已按内存自适应
 
 v0.4.8 起 `max_concurrent_connections` 不写死：留空时按「连接缓冲不超过物理内存
-50%」推算，范围 1024..16384。
+50%」推算，范围 1024..16384。v0.5.2 起推算用的是配置里**实际的** buffer 尺寸
+（此前固定按默认的 128KiB / 32KiB 算，buffer 写成 256KiB 而并发留空时会被内存护栏
+拒绝启动），并且连同建连阶段的 buffer 一起不超过物理内存的 75%：自动算出来的值
+在任何内存规模的机器上都能启动，小内存机器上会低于 1024。下表是默认 buffer 下的值：
 
 | 物理内存 | 默认并发 | 备注 |
 | --- | --- | --- |
@@ -462,11 +465,11 @@ cargo build --release
 | `[warp]` | `refresh_interval` | 周期刷新 WireGuard 配置的间隔。默认 24h |
 | `[warp]` | `register_cooldown` | 两次重注册之间的最小间隔。默认 10m |
 | `[warp]` | `mtu` | WireGuard 隧道 MTU。默认 1280（IPv6 最小 MTU，最保守，wgcf 同）；确认路径 MTU 足够时可上调，范围 576..=1420 |
-| `[warp]` | `tcp_buffer_size` | smoltcp TCP 单向窗口。默认 262144；每连接约占 2 倍内存 |
+| `[warp]` | `tcp_buffer_size` | smoltcp TCP 单向窗口。默认 131072；每连接约占 2 倍内存 |
 | `[warp]` | `reserved_bytes` | v0.5.0：在 WireGuard 报文头携带 WARP `client_id`（即其它客户端配置里的 `reserved`）。默认 `true` |
 | `[warp]` | `netstack_shards` | v0.5.0：用户态网络栈分片数。默认 `0` = 按 CPU 核数自动选择（上限 8） |
-| `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 1024 / 128 |
-| `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向 relay buffer。默认 65536 |
+| `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 按内存和 buffer 自适应 / 512 |
+| `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向 relay buffer。默认 32768 |
 | `[limits]` | `relay_close_grace` | v0.3.2：双向 relay 中一侧退出后给对端的优雅窗口；超时 abort 兜底。默认 `500ms` |
 | `[limits]` | `connect_timeout` / `happy_eyeballs_delay` | 全候选总超时与错峰拨号间隔 |
 | `[limits]` | `max_dial_candidates` / `max_parallel_dials` | 每个目标的候选数和同时在飞拨号硬上限 |
@@ -474,7 +477,7 @@ cargo build --release
 | `[health]` | `confirm_delay` / `canary_hosts` | v0.5.0：探针失败后的复核间隔（默认 `3s`）；业务失败率过高时用来对照的知名站点 |
 | `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、连续 2 次被标记才换 IP |
 | `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
-| `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL、请求 UA、换 IP 后是否注销旧账户 |
+| `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL（默认 Google 首页和搜索页）、请求 UA、换 IP 后是否注销旧账户 |
 | `[reputation]` | `detect_cn_region` / `cn_region_give_up_after` / `cn_region_pause` | v0.5.1：出口被 Google 当成中国大陆 IP 时也换 IP。默认开启；连续 3 轮换不到地区正常的出口后暂停 `12h` |
 | `[dns]` | `mode` / `max_cache_entries` | 宿主/隧道 DNS 选择与有界缓存 |
 | `[recovery]` | `reconnect_after` 等四档 | 触发每一级恢复动作的连续失败次数阈值 |
@@ -645,7 +648,7 @@ curl -f http://127.0.0.1:9090/livez
 > 内存泄漏自查（v0.3.3+）：抓 `warp_rust_netstack_sockets_active`，它应稳定贴合活跃连接数。
 > 若它随时间单调上升而并发连接数平稳，说明有 socket 未释放——v0.3.3 已修复 `TcpConnection::connect`
 > 在失败/取消路径上泄漏 `2×tcp_buffer_size` 的 socket buffer，升级即可。每条 TCP 连接稳态占用约
-> `2×tcp_buffer_size`（默认 256KiB → 512KiB），另加两方向 relay buffer（默认共 128KiB）。
+> `2×tcp_buffer_size`（默认 128KiB → 256KiB），另加两方向 relay buffer（默认共 64KiB）。
 
 ```bash
 # systemctl 自带（最简单）

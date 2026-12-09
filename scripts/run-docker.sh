@@ -97,7 +97,7 @@ device_model = "warp-rust"
 refresh_interval = "24h"
 register_cooldown = "10m"
 mtu = 1280
-tcp_buffer_size = 262144
+tcp_buffer_size = 131072
 
 [health]
 interval = "30s"
@@ -121,15 +121,15 @@ bind = "0.0.0.0:9090"
 enabled = false
 
 [limits]
-max_concurrent_connections = 1024
-max_pending_dials = 128
+# max_concurrent_connections 留空：按物理内存和实际 buffer 自适应。
+max_pending_dials = 512
 handshake_timeout = "10s"
-connect_timeout = "12s"
+connect_timeout = "8s"
 happy_eyeballs_delay = "200ms"
 max_dial_candidates = 8
 max_parallel_dials = 2
 idle_timeout = "300s"
-relay_buffer_size = 65536
+relay_buffer_size = 32768
 auth_fail_sleep = "1s"
 relay_close_grace = "500ms"
 

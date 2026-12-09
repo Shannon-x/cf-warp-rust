@@ -53,7 +53,7 @@ device_model = "warp-rust"
 refresh_interval = "24h"
 register_cooldown = "10m"
 mtu = 1280
-tcp_buffer_size = 262144
+tcp_buffer_size = 131072
 # v0.5.0：在每个 WireGuard 报文头里携带 WARP 的 client_id（其它客户端配置里的
 # `reserved`）。Cloudflare 靠它识别设备，不带时部分地区会握手超时或断流。
 reserved_bytes = true
@@ -80,8 +80,10 @@ check_interval = "5m"              # 正常情况下的探测间隔（不能小�
 recheck_delay = "20s"              # 发现被标记后多久复核
 confirm_checks = 2                 # 连续几次被标记才换 IP
 timeout = "10s"                    # 单次探测超时
-# 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词
-urls = ["https://www.google.com/search?q={q}&hl=en"]
+# 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词。
+# v0.5.2：默认同时探首页和搜索页——Google 对两者的拦截是分开判断的，
+# 出现过首页要求人机验证而搜索页正常的情况。
+urls = ["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en"]
 max_candidates_per_rotation = 4    # 每轮最多尝试几个候选账户
 rotation_cooldown = "5m"           # 两轮换 IP 的最小间隔；失败时翻倍，封顶 1h
 max_rotations_per_hour = 4         # 每小时最多几轮
@@ -115,15 +117,19 @@ bind = "0.0.0.0:9090"
 enabled = false
 
 [limits]
-max_concurrent_connections = 1024
-max_pending_dials = 128
+# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存和下面实际配置的
+# buffer 自适应（目标是连接缓冲占内存的一半，范围 1024..16384，小内存机器按
+# 内存的 75% 封顶），换机器、加内存、改 buffer 都自动跟上。
+# 想钉死某个值就取消下面这行的注释：
+# max_concurrent_connections = 8192
+max_pending_dials = 512
 handshake_timeout = "10s"
-connect_timeout = "12s"
+connect_timeout = "8s"
 happy_eyeballs_delay = "200ms"
 max_dial_candidates = 8
 max_parallel_dials = 2
 idle_timeout = "300s"
-relay_buffer_size = 65536
+relay_buffer_size = 32768
 auth_fail_sleep = "1s"
 relay_close_grace = "500ms"
 
