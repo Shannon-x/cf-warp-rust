@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# 默认只读；需要写权限的发布类 workflow 各自在 job 级别单独申请。
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -14,3 +18,87 @@ jobs:
     uses: ./.github/workflows/verify.yml
     with:
       ref: ${{ github.sha }}
+
+  # workflow 本身也是会出事的代码：表达式拼进 shell 造成注入、token 权限给得
+  # 过宽、checkout 把凭据留在工作区……这些在 YAML 里都不显眼。
+  #   · actionlint：语法、表达式类型、run 脚本里的 shell 问题（内嵌 shellcheck）
+  #   · zizmor：GitHub Actions 的安全审计（模板注入、过宽权限、凭据残留、
+  #     发布流程里的缓存投毒等），规则配置见 .github/zizmor.yml
+  # 两个工具都钉死版本并离线运行，结果只取决于仓库内容，不会无故变红。
+  workflow-lint:
+    name: lint workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: pipx run --spec actionlint-py==1.7.12.25 actionlint -color
+
+      - name: zizmor
+        run: pipx run zizmor==1.33.1 --offline --no-progress --min-severity medium .github/workflows
+
+  # 发布流程（release.yml / release-macos.yml）产出 musl 静态二进制以及 Windows、
+  # macOS 二进制，但此前只有打了 tag 之后才第一次为这些目标编译——平台相关的
+  # 编译 / 链接错误要到发布当场才暴露，而那时 tag 已经推出去了。这里在每个 PR 上
+  # 就按发布同样的 target 构建一遍，并在各平台真实的网络栈上跑隧道传输层的测试
+  # （UDP 收发的错误语义各平台不同，例如 Windows 会把 ICMP 不可达变成一次接收
+  # 错误）。
+  #
+  # 故意放在 ci.yml 而不是共享的 verify.yml：verify.yml 同时是发布门禁，macOS
+  # runner 的排队时间不可控，不能让它卡住 Linux / Windows 的发布。
+  release-targets:
+    name: build & tunnel tests (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runs-on: ubuntu-latest
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            runs-on: ubuntu-24.04-arm
+            musl: true
+          - target: x86_64-pc-windows-msvc
+            runs-on: windows-latest
+            musl: false
+          - target: aarch64-apple-darwin
+            runs-on: macos-latest
+            musl: false
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: cargo build
+        shell: bash
+        run: cargo build --locked --target "${TARGET}"
+
+      - name: cargo test (tunnel transport)
+        shell: bash
+        run: |
+          cargo test --manifest-path vendor/wireguard-netstack/Cargo.toml \
+            --all-features --locked --lib --target "${TARGET}"

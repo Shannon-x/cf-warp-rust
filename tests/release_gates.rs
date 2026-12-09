@@ -222,3 +222,197 @@ fn shared_verification_pins_and_checks_the_declared_msrv() {
         "verify.yml 缺少独立的 msrv job"
     );
 }
+
+// ── workflow 加固的守门测试 ──────────────────────────────────────────────────
+//
+// 下面这些性质在 YAML 里都「不显眼」：少写一行不会让任何 job 失败，只会让流程
+// 悄悄变得更脆弱或权限更宽。ci.yml 里的 zizmor 会审计其中的大部分，这里再用
+// 不依赖外部工具的方式钉一遍，本地 `cargo test` 就能发现回退。
+
+/// `.github/workflows` 下的全部 workflow：`(路径, 内容)`，按路径排序。
+fn all_workflows() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fs::read_dir(".github/workflows")
+        .expect("read .github/workflows")
+        .map(|entry| entry.expect("read workflow dir entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .map(|path| {
+            let path = path.to_string_lossy().replace('\\', "/");
+            let yaml = workflow(&path);
+            (path, yaml)
+        })
+        .collect();
+    out.sort();
+    assert!(out.len() >= 6, "workflow 文件数量异常: {}", out.len());
+    out
+}
+
+/// 顶层（无缩进）`key:` 下面的缩进块；没有这个 key 时返回 `None`。
+fn top_level_block<'a>(yaml: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    let header = format!("{key}:");
+    let mut lines = yaml.lines();
+    lines.by_ref().find(|line| line.trim_end() == header)?;
+    Some(
+        lines
+            .take_while(|line| line.is_empty() || line.starts_with(' '))
+            .filter(|line| !line.trim().is_empty())
+            .collect(),
+    )
+}
+
+/// 卡死的测试 / 构建不设上限会占着 runner 直到 6 小时的默认超时。
+#[test]
+fn every_runner_job_has_a_timeout() {
+    for (path, yaml) in all_workflows() {
+        for (name, body) in jobs(&yaml) {
+            // 调用可复用 workflow 的 job 没有 runs-on，超时由被调用方的 job 各自声明。
+            if !body.contains("runs-on:") {
+                continue;
+            }
+            assert!(
+                body.contains("timeout-minutes:"),
+                "{path} 的 job `{name}` 没有设置 timeout-minutes"
+            );
+        }
+    }
+}
+
+/// 写权限只能发给真正需要它的那个 job：workflow 级别的写权限会让编译阶段
+/// （执行所有依赖的 build script）也拿到能改仓库 / 推镜像的 token。
+#[test]
+fn workflows_grant_write_permissions_only_per_job() {
+    for (path, yaml) in all_workflows() {
+        let block = top_level_block(&yaml, "permissions")
+            .unwrap_or_else(|| panic!("{path} 没有声明 workflow 级别的 permissions"));
+        assert!(
+            !block.is_empty(),
+            "{path} 的 workflow 级别 permissions 为空"
+        );
+        for line in block {
+            assert!(
+                !line.contains("write"),
+                "{path} 在 workflow 级别授予了写权限: {}",
+                line.trim()
+            );
+        }
+    }
+}
+
+/// checkout 默认把 token 写进 `.git/config`，之后同一个 job 里的任何步骤
+/// （包括依赖的 build script）都能读到它。这里没有任何 job 需要 `git push`。
+#[test]
+fn checkouts_never_persist_credentials() {
+    for (path, yaml) in all_workflows() {
+        let checkouts = yaml
+            .lines()
+            .filter(|line| line.contains("uses: actions/checkout@"))
+            .count();
+        let hardened = yaml
+            .lines()
+            .filter(|line| line.trim() == "persist-credentials: false")
+            .count();
+        assert_eq!(
+            checkouts, hardened,
+            "{path}: {checkouts} 处 checkout 中只有 {hardened} 处设置了 persist-credentials: false"
+        );
+    }
+}
+
+/// `${{ inputs.* }}` 是手动触发时的任意输入。直接拼进 `run:` 的脚本文本就是
+/// 脚本注入；它只能出现在 `ref:` 这类 action 参数里，或赋给一个环境变量，再由
+/// 脚本以 `"$VAR"` 的形式读取。
+#[test]
+fn workflow_inputs_never_reach_shell_text_directly() {
+    for (path, yaml) in all_workflows() {
+        for (index, line) in yaml.lines().enumerate() {
+            if !line.contains("inputs.") {
+                continue;
+            }
+            let trimmed = line.trim();
+            let key = trimmed.split(':').next().unwrap_or_default();
+            let is_env_assignment = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            assert!(
+                key == "ref" || is_env_assignment,
+                "{path}:{} 把 inputs 直接用在了 `ref:` / 环境变量赋值之外的位置: {trimmed}",
+                index + 1
+            );
+        }
+    }
+}
+
+/// 发布流程要产出的每一个 target，都必须在 PR 阶段（ci.yml）就构建过一遍；
+/// 否则平台相关的编译 / 链接错误要等 tag 推出去之后才会暴露。
+#[test]
+fn ci_builds_every_target_the_release_workflows_publish() {
+    let ci = workflow(".github/workflows/ci.yml");
+    let mut targets = BTreeSet::new();
+    for path in [
+        ".github/workflows/release.yml",
+        ".github/workflows/release-macos.yml",
+    ] {
+        for line in workflow(path).lines() {
+            let Some(rest) = line.split("--target ").nth(1) else {
+                continue;
+            };
+            let target = rest.split_whitespace().next().unwrap_or_default();
+            if !target.starts_with("${{") {
+                targets.insert(target.to_string());
+            }
+        }
+        for line in workflow(path).lines() {
+            if let Some(target) = line.trim().strip_prefix("- target: ") {
+                targets.insert(target.trim().to_string());
+            }
+        }
+    }
+    assert!(
+        targets.len() >= 4,
+        "没有从发布 workflow 里解析出预期的 target 列表: {targets:?}"
+    );
+    for target in targets {
+        assert!(
+            ci.contains(&format!("- target: {target}")),
+            "ci.yml 没有构建发布目标 {target}"
+        );
+    }
+}
+
+/// workflow 自身的 lint / 安全审计，以及依赖漏洞审计，都必须留在 CI 里。
+#[test]
+fn ci_lints_workflows_and_audits_dependencies() {
+    let ci = workflow(".github/workflows/ci.yml");
+    for required in ["actionlint", "zizmor", "--offline"] {
+        assert!(ci.contains(required), "ci.yml 缺少 `{required}`");
+    }
+
+    let security = workflow(".github/workflows/security.yml");
+    for required in ["cargo audit", "schedule:", "Cargo.lock"] {
+        assert!(
+            security.contains(required),
+            "security.yml 缺少 `{required}`"
+        );
+    }
+}
+
+/// 镜像必须按 Cargo.lock 构建，否则镜像里的依赖版本可能和 CI 验证过的不一致。
+#[test]
+fn docker_image_is_built_from_the_lockfile() {
+    let dockerfile = fs::read_to_string("Dockerfile").expect("read Dockerfile");
+    let builds: Vec<&str> = dockerfile
+        .lines()
+        .filter(|line| line.contains("cargo build"))
+        .collect();
+    assert!(!builds.is_empty(), "Dockerfile 里没有 cargo build");
+    for line in builds {
+        assert!(
+            line.contains("--locked"),
+            "Dockerfile 的构建命令没有带 --locked: {}",
+            line.trim()
+        );
+    }
+}

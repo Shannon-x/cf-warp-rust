@@ -1,0 +1,21 @@
+# Dependabot：每周检查一次依赖更新，以 PR 的形式提出；CI 会照常验证这些 PR。
+# 小版本 / 补丁更新合并成一个 PR，避免一周收到十几个。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ['*']
