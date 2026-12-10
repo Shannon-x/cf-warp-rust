@@ -37,6 +37,17 @@ impl TunnelTcpConnection {
         }
     }
 
+    /// 等到 [`Self::read`] 会立刻有结果：有数据可读，或者对端已经关闭。
+    ///
+    /// 中继任务用它等数据，等到了再去拿读缓冲，空闲连接不必一直占着一块。
+    pub async fn readable(&self) -> std::result::Result<(), wireguard_netstack::Error> {
+        tokio::select! {
+            biased;
+            _ = self.lease.retired.cancelled() => Err(wireguard_netstack::Error::ConnectionClosed),
+            _ = self.inner.readable() => Ok(()),
+        }
+    }
+
     pub async fn write_all(
         &self,
         data: &[u8],
@@ -863,6 +874,7 @@ mod tests {
             tcp_buffer_size: Some(4096),
             reserved: Some([1, 2, 3]),
             netstack_shards: Some(2),
+            tcp_buffer_budget: None,
         }
     }
 

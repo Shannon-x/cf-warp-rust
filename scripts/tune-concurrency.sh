@@ -1,40 +1,52 @@
 #!/usr/bin/env bash
 #
-# tune-concurrency.sh — 把 warp-rust 的并发限流从「个人代理」默认值调到高并发档
+# tune-concurrency.sh — 把 warp-rust 的并发上限交还给自动值（v0.6.0 起）
 #
-# 为什么需要它：`max_concurrent_connections` 默认 1024，而 install.sh 把这个值
-# **写死**在生成的配置里；`--update` 只替换二进制、不改配置，所以升级到再新的
-# 版本也不会自动提高并发。本脚本直接改配置并重启服务。
+# 为什么需要它：v0.6.0 之前每条连接启动时就预分配 320 KiB 缓冲，并发上限只能
+# 按内存往小里写，本脚本的旧版本和部分部署脚本因此把 `max_concurrent_connections`
+# **写死**在了配置里（常见的是 1024 的倍数，比如 2048）。v0.6.0 起缓冲按需分配、
+# 空闲归还，自动值在 2 GiB 内存的机器上就是单实例上限 30000 —— 但配置里写死的
+# 值优先，升级后仍然会卡在旧数字上，日志里是「连接被拒绝：达到
+# max_concurrent_connections」。本脚本把这一行注释掉并重启服务。
 #
-# 关键约束（改再多配置也绕不过）：
-#   · netstack 的 TCP ephemeral 端口池固定 32768 个 —— 这是**单实例**并发 TCP
-#     连接的架构天花板。需要更多就得多实例 + 负载均衡。
-#   · 每条已建立连接实打实占用 2×tcp_buffer_size + 2×relay_buffer_size 物理内存
-#     （smoltcp 的 buffer 是创建时预分配，不是按需增长）。所以并发上限由内存决定，
-#     本脚本会据此自动计算，不会盲目写一个大数字把机器打爆。
+# 它做的事：
+#   · 注释掉 [limits] max_concurrent_connections（改用自动值：约
+#     物理内存 × 35% ÷ 24 KiB，上限 30000）
+#   · 旧版 `--profile max-conn` 写下的小缓冲（tcp_buffer_size = 65536、
+#     relay_buffer_size = 16384）恢复为默认的 131072 / 32768。缓冲按需分配后
+#     调小它们换不来更多连接，只会让单条连接变慢
+#   · 其他配置一概不动；改动前备份，服务起不来自动回滚
+#
+# 仍然存在的限制：
+#   · 单实例上限 30000 条（用户态 TCP 栈只有 32768 个本地端口）。需要更多请
+#     运行多个实例，见 README「高并发部署」
 #
 # 用法：
-#   sudo bash tune-concurrency.sh                    # 自动按内存计算（balanced 档）
-#   sudo bash tune-concurrency.sh --profile max-conn # 榨并发：每连接内存再减半
-#   sudo bash tune-concurrency.sh --max 16384        # 手动指定并发上限
-#   sudo bash tune-concurrency.sh --dry-run          # 只看会改什么，不落盘
-#   sudo bash tune-concurrency.sh --revert           # 回滚到最近一次备份
-#
-# 两个档位（并发与单连接吞吐是此消彼长的，smoltcp 的 buffer 固定预分配，
-# 不能按需增长，所以必须在两者之间选）：
-#   balanced（默认）  tcp=128KiB relay=32KiB → 每连接 320KiB，单连接 ~7Mbps@150ms
-#   max-conn          tcp=64KiB  relay=16KiB → 每连接 160KiB，单连接 ~3.5Mbps@150ms
-# 同样内存下 max-conn 的并发是 balanced 的两倍。测速看的是多线程总带宽，
-# 通常 8-16 线程，所以单连接降一半对测速成绩影响远小于并发被拒。
+#   sudo bash tune-concurrency.sh               # 交还给自动值
+#   sudo bash tune-concurrency.sh --max 20000   # 手动钉死并发上限（1..=30000）
+#   sudo bash tune-concurrency.sh --dry-run     # 只看会改什么，不落盘
+#   sudo bash tune-concurrency.sh --revert      # 回滚到最近一次备份
+#   sudo bash tune-concurrency.sh --conf PATH   # 配置文件不在默认位置时
 
 set -euo pipefail
 
 CONF_FILE="${WARP_RUST_CONF:-/etc/warp-rust/config.toml}"
+BIN_FILE="${WARP_RUST_BIN:-/usr/local/bin/warp-rust}"
 SERVICE_NAME="warp-rust"
 DRY_RUN=0
 REVERT=0
 FORCE_MAX=""
-PROFILE="balanced"
+
+# 与 src/config.rs 保持一致
+MIN_VERSION="0.6.0"
+CONFIG_CEILING=30000          # MAX_CONCURRENT_CONNECTIONS
+CONNECTION_FIXED_BYTES=24576  # CONNECTION_FIXED_BYTES
+ADAPTIVE_CONNECTIONS_PERCENT=35
+DEFAULT_TCPBUF=131072
+DEFAULT_RELAY=32768
+# 旧版 --profile max-conn 写下的值
+LEGACY_TCPBUF=65536
+LEGACY_RELAY=16384
 
 RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; CYAN=$'\033[36m'; BOLD=$'\033[1m'; RESET=$'\033[0m'
 die()  { echo "${RED}✗ $*${RESET}" >&2; exit 1; }
@@ -45,11 +57,15 @@ ok()   { echo "${GREEN}✓${RESET} $*"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --max)     FORCE_MAX="${2:?--max 需要一个数值}"; shift ;;
-    --profile) PROFILE="${2:?--profile 需要 balanced 或 max-conn}"; shift ;;
+    --profile)
+      # v0.6.0 之前的参数。缓冲按需分配后不再有「用小缓冲换并发」的档位。
+      : "${2:?--profile 需要一个值}"
+      warn "--profile 自 v0.6.0 起不再需要，已忽略（缓冲按需分配，不用再拿单连接速度换并发）"
+      shift ;;
     --dry-run) DRY_RUN=1 ;;
     --revert)  REVERT=1 ;;
     --conf)    CONF_FILE="${2:?--conf 需要路径}"; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "未知参数：$1（用 --help 看帮助）" ;;
   esac
   shift
@@ -67,6 +83,22 @@ if [ "$REVERT" -eq 1 ]; then
   ok "已回滚到 $latest"
   systemctl restart "$SERVICE_NAME" && ok "服务已重启"
   exit 0
+fi
+
+# ── 版本检查 ────────────────────────────────────────────────────────────────
+# 自动值到 30000、缓冲按需分配都是 v0.6.0 才有的。在更早的版本上去掉写死的
+# 并发上限，得到的是旧的自动值（最高 16384，且每条连接预分配 320 KiB）。
+version_ge() {
+  [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+}
+if [ -x "$BIN_FILE" ]; then
+  BIN_VERSION="$("$BIN_FILE" --version 2>/dev/null | awk '{print $NF; exit}' || true)"
+  if [ -n "$BIN_VERSION" ] && ! version_ge "$BIN_VERSION" "$MIN_VERSION"; then
+    die "已安装的 warp-rust 是 ${BIN_VERSION}，本脚本需要 v${MIN_VERSION} 及以上。请先升级：
+    curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/install.sh | sudo bash -s -- --update"
+  fi
+else
+  warn "没有找到 $BIN_FILE，无法确认版本（Docker 或自定义路径部署可以忽略；本脚本针对 v${MIN_VERSION} 及以上）"
 fi
 
 # ── 读取现有值 ──────────────────────────────────────────────────────────────
@@ -127,77 +159,102 @@ set_toml() {
   rm -f "$tmp"
 }
 
+# 把 [section] 内的某个 key 整行注释掉，并在其上方留一行说明。
+# 与 set_toml 一样用 awk + cat 写回原文件，保留权限、属主与 SELinux 上下文。
+comment_out_toml() {
+  local file="$1" section="$2" key="$3" note="$4" tmp
+  tmp="$(mktemp)"
+  awk -v sect="$section" -v key="$key" -v note="$note" '
+    BEGIN { inside=0 }
+    {
+      if ($0 ~ "^[[:space:]]*\\[" sect "\\][[:space:]]*(#.*)?$") { inside=1; print; next }
+      if (inside && $0 ~ /^[[:space:]]*\[/) { inside=0; print; next }
+      if (inside) {
+        line=$0; sub(/#.*/, "", line)
+        if (line ~ "^[[:space:]]*" key "[[:space:]]*=") {
+          print "# " note
+          print "# " $0
+          next
+        }
+      }
+      print
+    }
+  ' "$file" > "$tmp"
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
+}
+
 CUR_MAX="$(read_toml "$CONF_FILE" limits max_concurrent_connections)"
 CUR_TCPBUF="$(read_toml "$CONF_FILE" warp tcp_buffer_size)"
 CUR_RELAY="$(read_toml "$CONF_FILE" limits relay_buffer_size)"
 CUR_DIALS="$(read_toml "$CONF_FILE" limits max_pending_dials)"
-CUR_CTO="$(read_toml "$CONF_FILE" limits connect_timeout)"
+CUR_PARALLEL="$(read_toml "$CONF_FILE" limits max_parallel_dials)"
 
-# ── 目标值：每连接内存减半，并发按可用内存推算 ──────────────────────────────
-case "$PROFILE" in
-  balanced) NEW_TCPBUF=131072; NEW_RELAY=32768 ;;   # 128KiB / 32KiB
-  max-conn) NEW_TCPBUF=65536;  NEW_RELAY=16384 ;;   # 64KiB / 16KiB —— 并发翻倍
-  *) die "--profile 只支持 balanced 或 max-conn（收到：$PROFILE）" ;;
-esac
-NEW_DIALS=512       # 建连速率上限 = max_pending_dials / connect_timeout
-NEW_CTO='"8s"'
-PER_CONN=$(( (NEW_TCPBUF + NEW_RELAY) * 2 ))   # 每条连接字节数 = 320KiB
-
-# 端口池硬上限：netstack EPHEMERAL_PORT_COUNT = 32768
-PORT_CEILING=32768
-# 配置层校验上限
-CONFIG_CEILING=16384
-
+# ── 自动值：与程序里的算法一致，仅用于展示，实际以启动日志为准 ──────────────
 MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
-[ "$MEM_KB" -gt 0 ] 2>/dev/null || die "无法读取 /proc/meminfo，请用 --max 手动指定"
+case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
 MEM_BYTES=$(( MEM_KB * 1024 ))
+if [ "$MEM_BYTES" -gt 0 ]; then
+  # 先除后乘是有意的：和程序里的整数运算顺序一致，算出来的数才一样。
+  # shellcheck disable=SC2017
+  AUTO_MAX=$(( MEM_BYTES / 100 * ADAPTIVE_CONNECTIONS_PERCENT / CONNECTION_FIXED_BYTES ))
+  [ "$AUTO_MAX" -gt "$CONFIG_CEILING" ] && AUTO_MAX=$CONFIG_CEILING
+  [ "$AUTO_MAX" -lt 1 ] && AUTO_MAX=1
+else
+  AUTO_MAX=2048   # 程序读不到物理内存时的保守值
+fi
 
 if [ -n "$FORCE_MAX" ]; then
   case "$FORCE_MAX" in
     ''|*[!0-9]*) die "--max 必须是正整数：$FORCE_MAX" ;;
   esac
-  NEW_MAX="$FORCE_MAX"
+  [ "$FORCE_MAX" -ge 1 ] && [ "$FORCE_MAX" -le "$CONFIG_CEILING" ] \
+    || die "--max 必须在 1..=${CONFIG_CEILING} 之间（单实例上限；需要更多请运行多个实例）"
+  NEW_MAX_LABEL="$FORCE_MAX"
+  EFFECTIVE_MAX="$FORCE_MAX"
 else
-  # 目标：满并发时连接缓冲不超过物理内存的 50%
-  NEW_MAX=$(( MEM_BYTES / 2 / PER_CONN ))
-  # 向下取整到 1024 的倍数，便于阅读
-  NEW_MAX=$(( NEW_MAX / 1024 * 1024 ))
-  [ "$NEW_MAX" -lt 1024 ] && NEW_MAX=1024
+  NEW_MAX_LABEL="自动（本机约 ${AUTO_MAX}）"
+  EFFECTIVE_MAX="$AUTO_MAX"
 fi
 
-[ "$NEW_MAX" -gt "$CONFIG_CEILING" ] && {
-  warn "计算值 $NEW_MAX 超过配置层上限 $CONFIG_CEILING，已收敛"
-  NEW_MAX=$CONFIG_CEILING
-}
+# 只恢复「恰好等于旧 max-conn 档」的缓冲：别的值是用户自己定的，不动。
+NEW_TCPBUF=""
+NEW_RELAY=""
+[ "$CUR_TCPBUF" = "$LEGACY_TCPBUF" ] && NEW_TCPBUF="$DEFAULT_TCPBUF"
+[ "$CUR_RELAY" = "$LEGACY_RELAY" ] && NEW_RELAY="$DEFAULT_RELAY"
 
-BUDGET=$(( NEW_MAX * PER_CONN ))
-PCT=$(( BUDGET * 100 / MEM_BYTES ))
+CHANGES=0
+[ -n "$FORCE_MAX" ] && [ "$CUR_MAX" != "$FORCE_MAX" ] && CHANGES=1
+[ -z "$FORCE_MAX" ] && [ -n "$CUR_MAX" ] && CHANGES=1
+[ -n "$NEW_TCPBUF" ] && CHANGES=1
+[ -n "$NEW_RELAY" ] && CHANGES=1
 
 echo
-echo "${BOLD}════════ warp-rust 并发调优 ════════${RESET}"
-printf "  档位            : %s\n" "$PROFILE"
-printf "  物理内存        : %.1f GiB\n" "$(awk -v b="$MEM_BYTES" 'BEGIN{print b/1073741824}')"
-printf "  每连接占用      : %d KiB  (2×tcp_buffer + 2×relay_buffer)\n" "$(( PER_CONN / 1024 ))"
+echo "${BOLD}════════ warp-rust 并发上限 ════════${RESET}"
+if [ "$MEM_BYTES" -gt 0 ]; then
+  printf "  物理内存 : %.1f GiB\n" "$(awk -v b="$MEM_BYTES" 'BEGIN{print b/1073741824}')"
+else
+  echo "  物理内存 : 读不到 /proc/meminfo"
+fi
 echo
-printf "  %-28s %-12s → %s\n" "max_concurrent_connections" "${CUR_MAX:-<未设置>}" "$NEW_MAX"
-printf "  %-28s %-12s → %s\n" "[warp] tcp_buffer_size"      "${CUR_TCPBUF:-<未设置>}" "$NEW_TCPBUF"
-printf "  %-28s %-12s → %s\n" "relay_buffer_size"           "${CUR_RELAY:-<未设置>}" "$NEW_RELAY"
-printf "  %-28s %-12s → %s\n" "max_pending_dials"           "${CUR_DIALS:-<未设置>}" "$NEW_DIALS"
-printf "  %-28s %-12s → %s\n" "connect_timeout"             "${CUR_CTO:-<未设置>}" "8s"
-echo
-printf "  满并发内存预算  : %.1f GiB (物理内存的 %d%%)\n" \
-       "$(awk -v b="$BUDGET" 'BEGIN{print b/1073741824}')" "$PCT"
+printf "  %-28s %-12s → %s\n" "max_concurrent_connections" "${CUR_MAX:-<自动>}" "$NEW_MAX_LABEL"
+[ -n "$NEW_TCPBUF" ] && printf "  %-28s %-12s → %s\n" "[warp] tcp_buffer_size" "$CUR_TCPBUF" "$NEW_TCPBUF"
+[ -n "$NEW_RELAY" ]  && printf "  %-28s %-12s → %s\n" "relay_buffer_size" "$CUR_RELAY" "$NEW_RELAY"
 echo "${BOLD}════════════════════════════════════${RESET}"
 echo
 
-if [ "$PCT" -ge 80 ]; then
-  die "内存预算达 ${PCT}%，过高。请用 --max 指定更小的值，或换内存更大的机器"
+# 建连阶段的备选连接也占本地端口：并发上限 + max_pending_dials ×
+# (max_parallel_dials − 1) 不能超过 32768。自动值会自己让出位置，手动值不会。
+if [ -n "$FORCE_MAX" ]; then
+  DIAL_PORTS=$(( ${CUR_DIALS:-512} * (${CUR_PARALLEL:-2} - 1) ))
+  if [ $(( FORCE_MAX + DIAL_PORTS )) -gt 32768 ]; then
+    die "--max ${FORCE_MAX} 加上建连阶段占用的 ${DIAL_PORTS} 个端口超过了 32768。请把 --max 调到 $(( 32768 - DIAL_PORTS )) 以内，或者不带 --max 使用自动值"
+  fi
 fi
-if [ "$PCT" -ge 60 ]; then
-  warn "内存预算达 ${PCT}%，偏高；若机器上还跑着别的服务请用 --max 调小"
-fi
-if [ "$NEW_MAX" -ge "$PORT_CEILING" ]; then
-  warn "并发已接近 netstack 端口池上限 ${PORT_CEILING}；再高必须拆多实例"
+
+if [ "$CHANGES" -eq 0 ]; then
+  ok "配置已经是这样，不需要改动"
+  exit 0
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -209,11 +266,15 @@ BACKUP="${CONF_FILE}.tune-bak.$(date +%Y%m%d-%H%M%S)"
 cp -a "$CONF_FILE" "$BACKUP"
 ok "配置已备份到 $BACKUP"
 
-set_toml "$CONF_FILE" limits max_concurrent_connections "$NEW_MAX"
-set_toml "$CONF_FILE" limits max_pending_dials          "$NEW_DIALS"
-set_toml "$CONF_FILE" limits relay_buffer_size          "$NEW_RELAY"
-set_toml "$CONF_FILE" limits connect_timeout            "$NEW_CTO"
-set_toml "$CONF_FILE" warp   tcp_buffer_size            "$NEW_TCPBUF"
+if [ -n "$FORCE_MAX" ]; then
+  set_toml "$CONF_FILE" limits max_concurrent_connections "$FORCE_MAX"
+elif [ -n "$CUR_MAX" ]; then
+  # 注释掉而不是删除：保留痕迹，一眼能看出这里发生过什么。
+  comment_out_toml "$CONF_FILE" limits max_concurrent_connections \
+    "max_concurrent_connections 已交还给自动值（v0.6.0：按物理内存，上限 30000）；如需钉死请取消下一行注释"
+fi
+[ -n "$NEW_TCPBUF" ] && set_toml "$CONF_FILE" warp   tcp_buffer_size   "$NEW_TCPBUF"
+[ -n "$NEW_RELAY" ]  && set_toml "$CONF_FILE" limits relay_buffer_size "$NEW_RELAY"
 ok "配置已更新"
 
 # 判断 systemd 服务是否存在。
@@ -247,21 +308,34 @@ if [ -n "$SVC_USER" ] && [ "$SVC_USER" != "root" ] && command -v runuser >/dev/n
   ok "服务用户 $SVC_USER 可读配置"
 fi
 
+# 每条连接占一个文件描述符。程序启动时会把软上限提到硬上限，这里只看
+# systemd 给的硬上限够不够；不够的话程序会自己把并发上限收紧并在日志里说明。
+NOFILE="$(systemctl show "$SERVICE_NAME" -p LimitNOFILE --value 2>/dev/null || true)"
+case "$NOFILE" in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$NOFILE" -lt $(( EFFECTIVE_MAX + 512 )) ]; then
+      warn "systemd 的 LimitNOFILE=${NOFILE} 小于并发上限 + 512；程序会把并发上限收紧到 $(( NOFILE - 512 ))。"
+      warn "要用满请在 /etc/systemd/system/${SERVICE_NAME}.service 的 [Service] 里写 LimitNOFILE=65535，然后 systemctl daemon-reload"
+    fi
+    ;;
+esac
+
 info "重启服务..."
 systemctl restart "$SERVICE_NAME"
 sleep 2
 if systemctl is-active --quiet "$SERVICE_NAME"; then
   ok "服务已重启并在运行"
   echo
-  info "验证生效（新值应出现在启动日志里）："
-  echo "    journalctl -u ${SERVICE_NAME} -n 30 --no-pager | grep -i 'max_concurrent\\|SOCKS5 listening'"
+  info "验证生效（启动日志里有一行「容量」，写着实际的并发上限和缓冲预算）："
+  echo "    journalctl -u ${SERVICE_NAME} -n 40 --no-pager | grep -E '容量|SOCKS5 listening'"
   echo
-  info "持续观察这三个指标："
-  echo "    watch -n5 \"curl -s localhost:9090/metrics | grep -E 'conns_rejected|netstack_sockets_active|ephemeral_port_exhausted'\""
+  info "持续观察这几个指标："
+  echo "    watch -n5 \"curl -s localhost:9090/metrics | grep -E 'conns_rejected|max_concurrent_connections|buffer_memory|ephemeral_port_exhausted'\""
   echo
-  echo "  · conns_rejected_total 仍在涨      → 并发上限还是不够，加 --max 再调"
-  echo "  · ephemeral_port_exhausted 非零    → 撞到 32768 端口池上限，必须拆多实例"
-  echo "  · netstack_sockets_active 稳定不涨 → 正常"
+  echo "  · conns_rejected_total 仍在涨          → 并发上限还是不够；已是 30000 就需要多实例"
+  echo "  · buffer_memory_denied_total 持续在涨  → 缓冲预算偏小，大流量连接被限速；加内存或调大 buffer_memory_mb"
+  echo "  · ephemeral_port_exhausted_total 非零  → 本地端口用完，需要多实例"
 else
   warn "服务未能启动，正在回滚配置..."
   cp -a "$BACKUP" "$CONF_FILE"

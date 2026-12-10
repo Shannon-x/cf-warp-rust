@@ -57,8 +57,8 @@ tcp_buffer_size = 131072
 # v0.5.0：在每个 WireGuard 报文头里携带 WARP 的 client_id（其它客户端配置里的
 # `reserved`）。Cloudflare 靠它识别设备，不带时部分地区会握手超时或断流。
 reserved_bytes = true
-# v0.5.0：用户态网络栈分片数。0 = 按 CPU 核数自动选择（上限 8）；每个分片有
-# 独立的锁和轮询任务，高并发时不再串行在一把全局锁上。
+# 用户态网络栈分片数。每个分片有独立的锁和轮询任务。0 = 自动：v0.6.0 起按并发
+# 上限推算（约每 256 条连接一个分片，不少于按 CPU 核数算出的值，上限 256）。
 netstack_shards = 0
 
 [health]
@@ -132,11 +132,15 @@ bind = "0.0.0.0:9090"
 enabled = false
 
 [limits]
-# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存和下面实际配置的
-# buffer 自适应（目标是连接缓冲占内存的一半，范围 1024..16384，小内存机器按
-# 内存的 75% 封顶），换机器、加内存、改 buffer 都自动跟上。
-# 想钉死某个值就取消下面这行的注释：
+# max_concurrent_connections 不写死：留空时按内存自动推算（内存 × 35% ÷ 24KiB，
+# 2 GiB 起就是单实例上限 30000）。内存指物理内存和容器内存上限（--memory）里
+# 较小的那个。每条连接占一个文件描述符，容器的 nofile 硬上限要不低于
+# 并发上限 + 512（--ulimit nofile=65535:65535）。
+# 想钉死某个值就取消下面这行的注释（范围 1..=30000）：
 # max_concurrent_connections = 8192
+# v0.6.0：全部连接的收发缓冲和中继缓冲合计最多占用的内存（MiB）。留空或 0 时
+# 取内存的 25%。用完后连接退到每个方向 4KiB 的保底继续工作，不会断。
+# buffer_memory_mb = 1024
 max_pending_dials = 512
 handshake_timeout = "10s"
 connect_timeout = "8s"

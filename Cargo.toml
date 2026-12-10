@@ -1,6 +1,6 @@
 [package]
 name = "warp-rust"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -60,6 +60,12 @@ bytes = "1"
 parking_lot = "0.13"
 rand = "0.10"
 subtle = "2"
+
+# 读取并提升文件描述符上限（见 src/fdlimit.rs）。rustix 本来就在依赖树里
+# （tempfile 用它），这里只是多开 `process` 这一组接口；它自己不含 unsafe 以外的
+# 新依赖，musl 静态构建下直接走系统调用。
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # 只在测试里多开 `test-util`：用暂停的虚拟时钟测「等多久、谁先连上」这类和时间

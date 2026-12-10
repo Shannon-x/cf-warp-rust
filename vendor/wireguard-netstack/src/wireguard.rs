@@ -61,7 +61,7 @@ use tokio::sync::mpsc;
 use zerocopy::IntoBytes;
 
 use crate::error::{Error, Result};
-use crate::netstack::{DEFAULT_MTU, DEFAULT_TCP_BUFFER_SIZE};
+use crate::netstack::{BufferBudget, DEFAULT_MTU, DEFAULT_TCP_BUFFER_SIZE};
 
 const UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 /// 候选传输握手期间，多久强制重发一次握手请求。
@@ -104,6 +104,10 @@ pub struct WireGuardConfig {
     /// 用户态 netstack 的分片（shard）数量。`None` 或 `Some(0)` 表示按 CPU 核数
     /// 自动选择。见 `netstack` 模块顶部的说明。
     pub netstack_shards: Option<usize>,
+    /// 全部 TCP socket 收发缓冲共用的内存预算。`None` 表示不设上限：每条连接的
+    /// 缓冲都可以涨到 `tcp_buffer_size`。同一个预算可以交给多条隧道共用（换代时
+    /// 新旧两条隧道同时存在）。见 `netstack` 模块顶部「弹性缓冲」一节。
+    pub tcp_buffer_budget: Option<BufferBudget>,
 }
 
 /// 构造一条 [`Transport`] 所需的密钥材料。与隧道同寿命，原地重连时复用。
@@ -523,6 +527,8 @@ pub struct WireGuardTunnel {
     tcp_buffer_size: usize,
     /// 请求的 netstack shard 数（0 = 自动）。
     netstack_shards: usize,
+    /// TCP socket 缓冲的内存预算。
+    tcp_buffer_budget: Option<BufferBudget>,
     /// Channel to send received IP packets.
     incoming_tx: mpsc::Sender<BytesMut>,
     /// Channel to receive IP packets to send.
@@ -595,6 +601,7 @@ impl WireGuardTunnel {
             mtu: config.mtu.unwrap_or(DEFAULT_MTU as u16),
             tcp_buffer_size: config.tcp_buffer_size.unwrap_or(DEFAULT_TCP_BUFFER_SIZE),
             netstack_shards: config.netstack_shards.unwrap_or(0),
+            tcp_buffer_budget: config.tcp_buffer_budget.clone(),
             incoming_tx,
             incoming_rx: Mutex::new(Some(incoming_rx)),
             outgoing_tx,
@@ -630,6 +637,11 @@ impl WireGuardTunnel {
     /// 请求的 netstack shard 数（0 = 自动）。
     pub fn netstack_shards(&self) -> usize {
         self.netstack_shards
+    }
+
+    /// TCP socket 缓冲的内存预算。
+    pub fn tcp_buffer_budget(&self) -> Option<BufferBudget> {
+        self.tcp_buffer_budget.clone()
     }
 
     /// 当前生效传输的对端地址。
@@ -995,6 +1007,7 @@ pub(crate) mod testutil {
             tcp_buffer_size: Some(65_535),
             reserved,
             netstack_shards: Some(2),
+            tcp_buffer_budget: None,
         }
     }
 }

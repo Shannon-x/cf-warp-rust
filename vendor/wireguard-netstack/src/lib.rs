@@ -67,6 +67,6 @@ pub use config::WgConfigFile;
 #[cfg(feature = "doh")]
 pub use dns::{DnsConfig, DohResolver, DohServerConfig};
 pub use error::{Error, Result};
-pub use netstack::{NetStack, TcpConnection, UdpHandle, DEFAULT_MTU};
+pub use netstack::{BufferBudget, NetStack, TcpConnection, UdpHandle, DEFAULT_MTU};
 pub use tunnel::ManagedTunnel;
 pub use wireguard::{StandbyTransport, WireGuardConfig, WireGuardTunnel};

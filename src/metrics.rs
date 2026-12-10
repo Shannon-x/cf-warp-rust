@@ -55,6 +55,17 @@ pub const M_CONNS_REJECTED_UNHEALTHY: &str = "warp_rust_conns_rejected_tunnel_un
 pub const M_CONNS_REJECTED_DIAL_PRESSURE: &str = "warp_rust_conns_rejected_dial_pressure_total";
 /// `[egress] strict_family = true` 时，因目标没有选定那一族的地址而被拒的连接数。
 pub const M_CONNS_REJECTED_FAMILY: &str = "warp_rust_conns_rejected_family_total";
+/// 内存预算用完、中继任务只拿到小缓冲的次数。持续增长说明 `buffer_memory_mb`
+/// 对当前流量偏小。
+///
+/// 同一个预算的用量和 TCP 缓冲想增长而被拒的次数由 vendored wireguard-netstack
+/// 直接上报：`warp_rust_buffer_memory_bytes`（gauge）和
+/// `warp_rust_buffer_memory_denied_total`（counter）。
+pub const M_RELAY_BUFFER_SMALL: &str = "warp_rust_relay_buffer_small_total";
+/// 启动时算出来的缓冲内存预算（字节）。
+pub const M_BUFFER_MEMORY_LIMIT: &str = "warp_rust_buffer_memory_limit_bytes";
+/// 启动时生效的并发上限。
+pub const M_MAX_CONCURRENT: &str = "warp_rust_max_concurrent_connections";
 pub const M_HANDSHAKE_TIMEOUT: &str = "warp_rust_handshake_timeout_total";
 pub const M_IDLE_TIMEOUT: &str = "warp_rust_idle_timeout_total";
 pub const M_AUTH_FAIL: &str = "warp_rust_auth_fail_total";

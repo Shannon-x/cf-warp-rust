@@ -1,8 +1,9 @@
-# smoltcp 0.14.0（带丢包恢复补丁的 vendored fork）
+# smoltcp 0.14.0（带丢包恢复和弹性缓冲补丁的 vendored fork）
 
 这里是 [smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14.0（上游 commit
 `cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3`，0BSD 许可，见 `LICENSE-0BSD.txt`）
-加上一个很小的补丁。只有 `vendor/wireguard-netstack` 依赖它。
+加上两个补丁：TCP 发送端的丢包恢复（v0.5.0），和按需分配的 TCP 缓冲（v0.6.0）。
+只有 `vendor/wireguard-netstack` 依赖它。
 
 ## 为什么要 fork
 
@@ -30,8 +31,11 @@ SACK 信息来决定重传什么。上游的两个版本在丢包时各有一个
 
 ## 改了什么
 
-全部改动都在 `src/socket/tcp.rs`，每一处都带 `[cf-warp-rust]` 标记，
-`grep -n 'cf-warp-rust' src/socket/tcp.rs` 可以列出来。
+改动在 `src/socket/tcp.rs` 和 `src/storage/ring_buffer.rs`（外加
+`src/storage/mod.rs` 里的一行导出），每一处都带 `[cf-warp-rust]` 标记，
+`grep -rn 'cf-warp-rust' src/` 可以列出来。
+
+### 丢包恢复（`src/socket/tcp.rs`）
 
 1. **丢包恢复按“回合”进行（RFC 6582 的 `recover`）。** 第三个重复 ACK 进入恢复时
    记下当时的 SND.NXT，直到这之前发出的数据全部被确认、或者重传定时器触发，才算
@@ -61,6 +65,37 @@ SACK 信息来决定重传什么。上游的两个版本在丢包时各有一个
 已知的不足：整体重发会浪费带宽（重发的大部分数据对端其实已经收到）。更好的做法
 是用对端的 SACK 信息只重传真正丢失的段，这需要在发送端维护 SACK 记分板，留待以后。
 
+### 按需分配的 TCP 缓冲（v0.6.0）
+
+上游的 `SocketBuffer`（`RingBuffer<u8>`）在创建时就要给足存储。netstack 给每条
+连接的收发方向各 128 KiB，3 万条连接就是 7.3 GiB 的地址空间；内存页是用到才
+真正分配的，但用过一次就一直驻留到连接关闭。实测 3 万条连接各传过 160 KiB 之后
+进程占约 3.9 GiB，全部空闲也不归还。
+
+1. **`RingBuffer::elastic(limit, floor, budget)`**（`ring_buffer.rs`）。存储从空
+   开始，写入时按需增长：第一步 4096 字节，之后每次翻倍，直到 `limit`。
+   `capacity()` 返回的仍然是 `limit`，所以窗口缩放系数和通告窗口的上限都不变；
+   环形缓冲内部的下标运算改为对实际存储大小取模。用 `RingBuffer::new` 创建的
+   缓冲行为与上游完全相同。
+2. **`trim()`** 把存储收回到上次 `trim` 以来的最大填充量（向上取到 2 的幂），
+   空闲的缓冲收回到 0。由使用方定时调用。
+3. **`BufferBudget`**：任意多个弹性缓冲共用的内存预算。增长到 `floor` 为止总是
+   允许（保底，可以让总量超过预算）；超过 `floor` 的增长要向预算申请，申请不到
+   就不长。`try_reserve` / `release` 是公开的，别的缓冲（本项目的 SOCKS5 中继
+   缓冲）可以记到同一份预算里。
+4. **`window()` 反映能不能长。** 弹性缓冲的可用窗口是
+   `min(limit − len, 当前空闲 + 还能长多少)`。预算用完时通告窗口自然变小，对端
+   自己慢下来。
+5. **收段时先要内存**（`tcp.rs` 的 `process`）。窗口内的数据段在写入之前先调用
+   `rx_buffer.reserve(..)`；要不到内存时按「窗口外的段」处理：不收，只回一个
+   ACK，对端会重传。这种情况只发生在通告窗口之后预算被别的连接用掉的时候。
+6. **`Socket::trim_buffers()` / `Socket::buffer_allocated()`**。发送缓冲随时可以
+   收；接收缓冲在有乱序数据（assembler 非空）时不收，因为乱序数据放在已填充
+   部分之后，收回存储会把它们丢掉。
+
+没有改动的：`RingBuffer` 的公开方法签名、定长缓冲的全部行为、`no_std` /
+无 `alloc` 的构建（弹性缓冲的代码都在 `feature = "alloc"` 之下）。
+
 ## 与上游目录的差别
 
 只保留了 `src/`、`build.rs` 和许可证。examples、benches、fuzz、`tests/netsim.rs`
@@ -73,8 +108,9 @@ SACK 信息来决定重传什么。上游的两个版本在丢包时各有一个
 cargo test --manifest-path vendor/smoltcp/Cargo.toml --lib --locked
 ```
 
-这会跑上游的全部单元测试（673 个）加补丁自己的 11 个（`tcp.rs` 测试模块里
-“Loss recovery” 一节）。CI 的 verify 流程里有这一步。
+这会跑上游的全部单元测试（673 个）加补丁自己的 26 个：丢包恢复 11 个（`tcp.rs`
+测试模块里 “Loss recovery” 一节），弹性缓冲 15 个（`ring_buffer.rs` 里
+`test_elastic_*` 等 11 个，`tcp.rs` 末尾 4 个）。CI 的 verify 流程里有这一步。
 
 这个目录不做 `cargo fmt --check` / `clippy -D warnings`：代码风格跟随上游。
 
@@ -85,7 +121,9 @@ Dependabot 不会更新这个目录。上游出新版本时：
 1. 先看上游是否已经实现了 RFC 6582 的 partial ACK 重传（搜 `partial` /
    `recover`）以及可配置的最小 RTO。都有了就删掉这个目录，让
    `vendor/wireguard-netstack/Cargo.toml` 直接依赖 crates.io 上的版本。
-2. 否则用新版本的 `src/`、`build.rs` 覆盖这里，把带 `[cf-warp-rust]` 标记的改动和
+2. 弹性缓冲是本项目自己的需求，上游没有对应的功能，升级时总要带过去。
+3. 用新版本的 `src/`、`build.rs` 覆盖这里，把带 `[cf-warp-rust]` 标记的改动和
    测试重新加回去，更新本文件开头的版本号和 commit。
-3. 升级后除了单元测试，还要拿真实的内核 TCP 对端在有丢包的链路上测一次上传
-   （例如 wireguard-go 加一个回显服务），确认没有秒级的停顿。
+4. 升级后除了单元测试，还要拿真实的内核 TCP 对端在有丢包的链路上测一次上传
+   （例如 wireguard-go 加一个回显服务），确认没有秒级的停顿；再开几千条连接
+   各传一点数据，确认空闲之后内存回落。

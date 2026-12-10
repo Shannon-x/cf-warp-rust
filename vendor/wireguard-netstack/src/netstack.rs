@@ -24,6 +24,24 @@
 //! N 个 shard 让每包扫描的 socket 数降到 1/N，同时并行度升到 N，容量大致按
 //! N² 增长。
 //!
+//! shard 数不必受核数限制：每个 shard 只是一个 tokio task，多出来的 shard 换来
+//! 的是每轮 poll 要扫的 socket 更少。3 万条连接、4 核机器上实测，4 个 shard 时
+//! 每个小请求耗 2 ms CPU，64 个 shard 时 0.2 ms，256 个时 0.1 ms。上层按并发
+//! 上限决定 shard 数，见 [`shards_for_connections`]。
+//!
+//! # 弹性缓冲（v0.6.0）
+//!
+//! TCP socket 的收发缓冲不再在建连时按 `tcp_buffer_size` 一次分配。它们从零
+//! 开始，有数据要存时才分配，按 2 的幂增长到 `tcp_buffer_size` 为止；每个 shard
+//! 每隔 [`BUFFER_TRIM_INTERVAL`] 把上一轮没用到的部分还回去，空闲连接不占任何
+//! 缓冲内存。对端看到的接收窗口仍按 `tcp_buffer_size` 通告。
+//!
+//! 全部 socket 可以共用一个内存预算（[`BufferBudget`]）。预算用完后缓冲不再
+//! 增长：每条连接保底 [`TCP_BUFFER_FLOOR`] 字节，通告的窗口随之收小，存不下的
+//! 段被当作丢包、由对端重发。连接变慢，但不会因为内存耗尽被杀。
+//!
+//! 实现在 `vendor/smoltcp` 的补丁里（`RingBuffer::elastic`）。
+//!
 //! # LOCK DISCIPLINE
 //!
 //! 每个 shard 的 `NetStackInner` 被一把 `parking_lot::Mutex` 守着，该 shard 上
@@ -33,7 +51,10 @@
 //!    `interface.context`、`sockets.add/remove`、`rx_queue.push/pop`、
 //!    `tx_queue.drain` 等。
 //! 2. **不允许在锁内做**：
-//!    - 任何 `Vec::new` / `vec![..; N]` 等 heap alloc（尤其是 MB 级 socket buffer）
+//!    - 自己发起的 `Vec::new` / `vec![..; N]` 等 heap alloc。唯一的例外是弹性
+//!      缓冲：它在 smoltcp 收发数据的路径上增长、在定时回收时缩小，两者都只能
+//!      发生在锁内。单次最多分配并拷贝 `tcp_buffer_size` 字节，一条连接一生
+//!      增长的次数是对数级的
 //!    - IP / TCP packet 解析（`Ipv4Packet::new_checked` 等）—— 这只是日志用
 //!    - `format!`、`String::push_str`
 //!    - 任何 `.await` / 阻塞调用 / 跨线程 channel send
@@ -62,6 +83,7 @@ use smoltcp::socket::udp::{
     SendError as UdpSendError, Socket as UdpSocket,
 };
 use smoltcp::socket::Socket;
+pub use smoltcp::storage::BufferBudget;
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv4Packet,
@@ -89,10 +111,21 @@ pub const DEFAULT_MTU: usize = 1280;
 /// 上层配置调大；高并发服务不应默认按 1MiB/方向预分配。
 pub const DEFAULT_TCP_BUFFER_SIZE: usize = 256 * 1024;
 
-/// shard 数量上限。再多收益递减，而每个 shard 都有一个常驻 poll task。
-pub const MAX_SHARDS: usize = 16;
-/// 自动模式下的 shard 上限：按核数取，但不超过这个值。
+/// shard 数量上限。每个 shard 有一个常驻 poll task 和一份 `Interface`，再多
+/// 收益递减。
+pub const MAX_SHARDS: usize = 256;
+/// 只按核数自动选择时的 shard 上限。
 const AUTO_MAX_SHARDS: usize = 8;
+/// 按并发上限选 shard 数时，每个 shard 分到的连接数目标。smoltcp 每轮 poll 都要
+/// 把本 shard 的 socket 扫几遍，这个数越小每个包的开销越低。
+const TARGET_SOCKETS_PER_SHARD: usize = 256;
+
+/// 每条 TCP 连接每个方向的缓冲保底：内存预算用完后仍然给到这么多，保证连接
+/// 还能一个段一个段地往前走（MTU 上限 1420，装得下两到三个满段）。
+pub const TCP_BUFFER_FLOOR: usize = 4096;
+/// 每个 shard 回收空闲缓冲的间隔。一块缓冲在连续两次回收之间没被用到才会被
+/// 收回，所以突发流量之间隔几秒的连接不会反复分配。
+const BUFFER_TRIM_INTERVAL: Duration = Duration::from_secs(2);
 
 // 用户态 stack 不与宿主内核端口空间冲突；使用 Linux 常见动态范围
 // 32768..=65535，让 16384 并发配合 2 路 Happy Eyeballs 仍有完整容量。
@@ -111,9 +144,25 @@ const ORPHAN_LINGER: Duration = Duration::from_secs(5);
 /// 下限之后 RTO = SRTT + max(200ms, 4·RTTVAR)，高延迟、抖动大的链路仍然会得到
 /// 更长的超时。这个选项来自 `vendor/smoltcp` 的补丁。
 const TCP_RTO_FLOOR: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(200);
-/// 每个 shard 同时收尾的孤儿 socket 上限。隧道失联时没有任何 FIN 会被确认，
-/// 不设上限的话孤儿会连同它们的收发缓冲一起堆到 linger 到期。
-const MAX_ORPHANS_PER_SHARD: usize = 256;
+/// 全部 shard 合计同时收尾的孤儿 socket 上限。隧道失联时没有任何 FIN 会被
+/// 确认，不设上限的话孤儿会连同它们的收发缓冲和本地端口一起堆到 linger 到期。
+/// 孤儿占着端口，所以这个数要算进端口池的余量里，不能随 shard 数成倍放大。
+pub const MAX_ORPHANS_TOTAL: usize = 2048;
+/// 单个 shard 的孤儿上限的下限：shard 很多时每个 shard 也至少留这么多。
+const MIN_ORPHANS_PER_SHARD: usize = 8;
+
+/// 单个 shard 同时收尾的孤儿 socket 上限。
+fn orphans_per_shard(shard_count: usize) -> usize {
+    (MAX_ORPHANS_TOTAL / shard_count.max(1)).max(MIN_ORPHANS_PER_SHARD)
+}
+
+/// 并发上限为 `max_connections` 时该用多少个 shard：让每个 shard 的连接数不
+/// 超过 [`TARGET_SOCKETS_PER_SHARD`]，同时不少于按核数自动选出来的数。
+pub fn shards_for_connections(max_connections: usize) -> usize {
+    max_connections
+        .div_ceil(TARGET_SOCKETS_PER_SHARD)
+        .clamp(resolve_shard_count(0), MAX_SHARDS)
+}
 
 /// 把请求的 shard 数解析成实际值：0 表示按 CPU 核数自动选择。
 pub fn resolve_shard_count(requested: usize) -> usize {
@@ -427,6 +476,12 @@ pub(crate) struct Shard {
     /// Sender to queue packets for transmission through WireGuard.
     wg_tx: mpsc::Sender<BytesMut>,
     tcp_buffer_size: usize,
+    /// 全部 TCP socket 缓冲共用的内存预算，见模块顶部「弹性缓冲」一节。
+    tcp_buffer_budget: Option<BufferBudget>,
+    /// 本 shard 同时收尾的孤儿 socket 上限。
+    max_orphans: usize,
+    /// 本 shard 在全部 shard 里的位置，用来把各 shard 的定时回收错开。
+    shard_count: usize,
     /// PERF-2（warp-rust fork）：事件驱动 poll —— rx/read/write 路径唤醒 poll loop
     poll_notify: tokio::sync::Notify,
     /// 本 shard 拥有的 TCP 临时端口（`port % shard_count == index`）。
@@ -439,11 +494,17 @@ pub(crate) struct Shard {
 
 impl Shard {
     /// 创建第 `index` 个 shard（共 `shard_count` 个）。
-    fn new(wg_tunnel: Arc<WireGuardTunnel>, index: usize, shard_count: usize) -> Arc<Self> {
+    fn new(
+        wg_tunnel: Arc<WireGuardTunnel>,
+        index: usize,
+        shard_count: usize,
+        max_orphans: usize,
+    ) -> Arc<Self> {
         let tunnel_ip = wg_tunnel.tunnel_ip();
         let tunnel_ipv6 = wg_tunnel.tunnel_ipv6();
         let mtu = wg_tunnel.mtu() as usize;
         let tcp_buffer_size = wg_tunnel.tcp_buffer_size();
+        let tcp_buffer_budget = wg_tunnel.tcp_buffer_budget();
         let wg_tx = wg_tunnel.outgoing_sender();
 
         // Create the virtual device with the configured MTU
@@ -512,6 +573,9 @@ impl Shard {
             wg_tunnel,
             wg_tx,
             tcp_buffer_size,
+            tcp_buffer_budget,
+            max_orphans,
+            shard_count,
             poll_notify: tokio::sync::Notify::new(),
             tcp_ports: Mutex::new(EphemeralPortAllocator::new(index, shard_count)),
             udp_ports: Mutex::new(EphemeralPortAllocator::new(0, 1)),
@@ -564,22 +628,19 @@ impl Shard {
 
     /// Create a new TCP socket and return its handle.
     ///
-    /// PERF（warp-rust fork v0.3.1，Bug #5 (A)）：
-    /// 在较大的 tcp_buffer_size 配置下，rx+tx 会产生显著固定预分配。如果把
-    /// `vec![0u8; ...]` 放在 `inner.lock()` 之内，新连接建立时这把全局锁
-    /// 至少要被持有一次 ~毫秒级 alloc + zeroing 的时长，**严重阻塞**正在
-    /// 跑流量的所有其它连接 + poll loop。
-    ///
-    /// 修复：alloc / SocketBuffer 构造 / TcpSocket 配置全部在锁外完成，
-    /// 锁内只剩 `sockets.add(socket)` 一次 O(1) slab 插入。
-    ///
-    /// **锁内只允许 smoltcp state machine 操作；任何 alloc / 日志解析
-    /// 都必须在锁外做。** 见模块顶部 LOCK DISCIPLINE 注释。
+    /// 收发缓冲是弹性的：这里不分配任何内存，容量上限是 `tcp_buffer_size`，
+    /// 见模块顶部「弹性缓冲」一节。socket 的构造和配置在锁外完成，锁内只剩
+    /// `sockets.add(socket)` 一次 O(1) slab 插入。
     pub fn create_tcp_socket(&self) -> SocketHandle {
-        // ---- 锁外：分配 buffer + 构造 socket ----
-        let rx_buffer = SocketBuffer::new(vec![0u8; self.tcp_buffer_size]);
-        let tx_buffer = SocketBuffer::new(vec![0u8; self.tcp_buffer_size]);
-        let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
+        // ---- 锁外：构造 socket ----
+        let buffer = || {
+            SocketBuffer::elastic(
+                self.tcp_buffer_size,
+                TCP_BUFFER_FLOOR,
+                self.tcp_buffer_budget.clone(),
+            )
+        };
+        let mut socket = TcpSocket::new(buffer(), buffer());
         socket.set_nagle_enabled(false);
         socket.set_ack_delay(None);
         // 丢包恢复的两个选项都来自 `vendor/smoltcp` 的补丁，取舍和实测数据见
@@ -600,7 +661,7 @@ impl Shard {
         };
         // 可观测性：活跃 socket 数。create_tcp_socket / create_udp_socket_with 的每次
         // 分配都 +1，remove_socket 每次 -1，严格配对。若活跃连接数平稳而此 gauge 仍
-        // 单调上升，即为 socket（含 2×tcp_buffer_size buffer）泄漏的直接信号。
+        // 单调上升，即为 socket 泄漏的直接信号。
         metrics::gauge!("warp_rust_netstack_sockets_active").increment(1.0);
         self.tcp_sockets.fetch_add(1, Ordering::Relaxed);
         handle
@@ -710,6 +771,40 @@ impl Shard {
         socket.state()
     }
 
+    /// 现在读会不会立刻有结果：有数据可读，或者对端已经关闭（读到 EOF）。
+    pub fn recv_ready(&self, handle: SocketHandle) -> bool {
+        let inner = self.inner.lock();
+        let socket = inner.sockets.get::<TcpSocket>(handle);
+        socket.can_recv() || !socket.may_recv()
+    }
+
+    /// 把本 shard 全部 TCP socket 里上一轮没用到的缓冲还回去，返回释放的字节数。
+    /// 由 poll loop 每隔 [`BUFFER_TRIM_INTERVAL`] 调一次。
+    pub fn trim_tcp_buffers(&self) -> usize {
+        let mut inner = self.inner.lock();
+        let mut freed = 0;
+        for (_, socket) in inner.sockets.iter_mut() {
+            if let Socket::Tcp(socket) = socket {
+                freed += socket.trim_buffers();
+            }
+        }
+        freed
+    }
+
+    /// 本 shard 全部 TCP socket 的收发缓冲当前实际占用的字节数（测试与观测用）。
+    pub fn tcp_buffer_bytes(&self) -> usize {
+        let inner = self.inner.lock();
+        inner
+            .sockets
+            .iter()
+            .map(|(_, socket)| match socket {
+                Socket::Tcp(socket) => socket.buffer_allocated(),
+                #[allow(unreachable_patterns)]
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// PERF（warp-rust fork v0.3.1，Bug #5 (A)）：组合 recv —— 单次取锁完成
     /// `can_recv` → `recv_slice` → `may_recv` 三件事，给热路径的
     /// `TcpConnection::read` 用。
@@ -803,7 +898,7 @@ impl Shard {
             let mut inner = self.inner.lock();
             inner.sockets.get_mut::<TcpSocket>(handle).close();
             // 队列满时挤掉最老的那个——它已经得到过最长的收尾时间。
-            let evicted = if inner.orphans.len() >= MAX_ORPHANS_PER_SHARD {
+            let evicted = if inner.orphans.len() >= self.max_orphans {
                 inner.orphans.pop_front()
             } else {
                 None
@@ -1088,6 +1183,9 @@ impl Shard {
     ///
     /// 实测：idle 时几乎不耗 CPU；500Mbps 时立即响应（kick 唤醒）。
     pub async fn run_poll_loop(self: &Arc<Self>) -> Result<()> {
+        // 各 shard 的缓冲回收错开，不在同一时刻一起扫。
+        let stagger = BUFFER_TRIM_INTERVAL.mul_f64(self.index as f64 / self.shard_count as f64);
+        let mut next_trim = tokio::time::Instant::now() + BUFFER_TRIM_INTERVAL + stagger;
         loop {
             let sleep_dur = {
                 let mut inner = self.inner.lock();
@@ -1122,6 +1220,20 @@ impl Shard {
                 _ = tokio::time::sleep(sleep_dur) => {}
             }
             self.poll();
+
+            // 上面最长睡 1 秒，所以回收间隔实际落在 2 到 3 秒之间。
+            let now = tokio::time::Instant::now();
+            if now >= next_trim {
+                next_trim = now + BUFFER_TRIM_INTERVAL;
+                self.trim_tcp_buffers();
+                if self.index == 0 {
+                    if let Some(budget) = &self.tcp_buffer_budget {
+                        metrics::gauge!("warp_rust_buffer_memory_bytes").set(budget.used() as f64);
+                        metrics::counter!("warp_rust_buffer_memory_denied_total")
+                            .absolute(budget.denied() as u64);
+                    }
+                }
+            }
         }
     }
 }
@@ -1138,8 +1250,14 @@ impl NetStack {
     /// Create a new network stack backed by a WireGuard tunnel.
     pub fn new(wg_tunnel: Arc<WireGuardTunnel>) -> Arc<Self> {
         let count = resolve_shard_count(wg_tunnel.netstack_shards());
+        Self::with_orphan_cap(wg_tunnel, orphans_per_shard(count))
+    }
+
+    /// 同 [`Self::new`]，但直接指定每个 shard 的孤儿上限。
+    fn with_orphan_cap(wg_tunnel: Arc<WireGuardTunnel>, max_orphans: usize) -> Arc<Self> {
+        let count = resolve_shard_count(wg_tunnel.netstack_shards());
         let shards: Vec<Arc<Shard>> = (0..count)
-            .map(|index| Shard::new(wg_tunnel.clone(), index, count))
+            .map(|index| Shard::new(wg_tunnel.clone(), index, count, max_orphans))
             .collect();
         metrics::gauge!("warp_rust_netstack_shards").set(count as f64);
         log::info!(
@@ -1189,6 +1307,23 @@ impl NetStack {
     /// 已被上层关闭、仍在收尾的 TCP socket 数量。
     pub fn orphan_count(&self) -> usize {
         self.shards.iter().map(|shard| shard.orphan_count()).sum()
+    }
+
+    /// 全部 TCP socket 的收发缓冲当前实际占用的字节数（测试与观测用）。
+    pub fn tcp_buffer_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.tcp_buffer_bytes())
+            .sum()
+    }
+
+    /// 立刻做一轮缓冲回收，返回释放的字节数。常规路径由各 shard 的 poll loop
+    /// 定时做；这个入口留给测试和没有后台任务的调用方。
+    pub fn trim_tcp_buffers(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.trim_tcp_buffers())
+            .sum()
     }
 
     /// 推进全部 shard 一轮。返回是否有任何 shard 处理了报文。
@@ -1373,6 +1508,22 @@ impl TcpConnection {
             }
             if !may_recv {
                 return Ok(0); // 对端关闭
+            }
+            notified.await;
+        }
+    }
+
+    /// 等到 [`Self::try_recv`] 会立刻有结果：有数据可读，或者对端已经关闭。
+    ///
+    /// 配合 `try_recv` 使用，调用方可以等到真有数据时才去准备读缓冲，空闲连接
+    /// 不必一直占着一块。
+    pub async fn readable(&self) {
+        loop {
+            let notified = self.signals.read.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shard.recv_ready(self.handle) {
+                return;
             }
             notified.await;
         }
@@ -1938,6 +2089,16 @@ mod connect_leak_tests {
         tunnel_ipv6: Option<Ipv6Addr>,
         shards: usize,
     ) -> (Arc<NetStack>, Arc<WireGuardTunnel>) {
+        // 测试用小 buffer
+        test_netstack_with_buffers(tunnel_ipv6, shards, 4096, None).await
+    }
+
+    async fn test_netstack_with_buffers(
+        tunnel_ipv6: Option<Ipv6Addr>,
+        shards: usize,
+        tcp_buffer_size: usize,
+        tcp_buffer_budget: Option<BufferBudget>,
+    ) -> (Arc<NetStack>, Arc<WireGuardTunnel>) {
         let config = WireGuardConfig {
             private_key: [7u8; 32],
             peer_public_key: [9u8; 32],
@@ -1948,9 +2109,10 @@ mod connect_leak_tests {
             preshared_key: None,
             keepalive_seconds: None,
             mtu: Some(1280),
-            tcp_buffer_size: Some(4096), // 测试用小 buffer
+            tcp_buffer_size: Some(tcp_buffer_size),
             reserved: None,
             netstack_shards: Some(shards),
+            tcp_buffer_budget,
         };
         let wg = WireGuardTunnel::new(config)
             .await
@@ -2388,6 +2550,145 @@ mod connect_leak_tests {
             .sum()
     }
 
+    // -------------------------------------------------------------------------
+    // 弹性缓冲（v0.6.0）
+    // -------------------------------------------------------------------------
+
+    /// 建好但没有数据的连接不占任何缓冲内存；用过之后空闲下来，两轮回收内全部
+    /// 还回去，之后连接照常可用。
+    #[tokio::test]
+    async fn idle_connection_holds_no_buffer_memory() {
+        let budget = BufferBudget::new(1 << 20);
+        let (ns, wg) = test_netstack_with_buffers(None, 2, 65_536, Some(budget.clone())).await;
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let conn = establish(&ns, &wg, addr).await;
+        assert_eq!(ns.tcp_buffer_bytes(), 0, "建连本身不应分配缓冲");
+        assert_eq!(budget.used(), 0);
+
+        // 发一点数据：发送缓冲从最小的一档开始。
+        assert_eq!(conn.try_send(b"hello").unwrap(), 5);
+        assert_eq!(ns.tcp_buffer_bytes(), 4096);
+        let data = drain_segments(&ns, &wg)
+            .await
+            .into_iter()
+            .find(|seg| !seg.payload.is_empty())
+            .expect("data segment");
+        assert_eq!(data.payload, b"hello");
+
+        // 对端确认并回了 9000 字节（分段送达）：接收缓冲按需涨到 16 KiB。
+        let reply: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        for (i, chunk) in reply.chunks(1000).enumerate() {
+            ns.push_rx_packet(peer_segment_with(
+                &data,
+                TcpControl::None,
+                PEER_SEQ + i * 1000,
+                chunk,
+            ));
+        }
+        drain_segments(&ns, &wg).await;
+        assert_eq!(ns.tcp_buffer_bytes(), 4096 + 16_384);
+        assert_eq!(budget.used(), 4096 + 16_384);
+
+        let mut buf = vec![0u8; 16_384];
+        assert_eq!(conn.try_recv(&mut buf).unwrap(), 9000);
+        assert_eq!(&buf[..9000], &reply[..]);
+
+        // 刚用过：第一轮回收不动它。之后一直空闲：第二轮全部归还。
+        assert_eq!(ns.trim_tcp_buffers(), 0);
+        assert_eq!(ns.trim_tcp_buffers(), 4096 + 16_384);
+        assert_eq!(ns.tcp_buffer_bytes(), 0);
+        assert_eq!(budget.used(), 0);
+
+        // 归还之后连接照常收发。
+        ns.push_rx_packet(peer_segment_with(
+            &data,
+            TcpControl::Psh,
+            PEER_SEQ + 9000,
+            b"more",
+        ));
+        drain_segments(&ns, &wg).await;
+        assert_eq!(conn.try_recv(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"more");
+        assert_eq!(conn.try_send(b"again").unwrap(), 5);
+        assert_eq!(ns.tcp_buffer_bytes(), 2 * 4096);
+    }
+
+    /// 内存预算用完之后，连接只拿得到保底的那一块：写得进去的变少，但不会失败，
+    /// 也不会越过预算去分配。
+    #[tokio::test]
+    async fn spent_budget_keeps_connections_at_their_floor() {
+        let budget = BufferBudget::new(0);
+        let (ns, wg) = test_netstack_with_buffers(None, 1, 65_536, Some(budget.clone())).await;
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let conn = establish(&ns, &wg, addr).await;
+
+        let big = vec![0x5a_u8; 20_000];
+        assert_eq!(conn.try_send(&big).unwrap(), TCP_BUFFER_FLOOR);
+        assert_eq!(conn.try_send(&big).unwrap(), 0, "保底用完之后暂时写不进去");
+        assert!(conn.may_send());
+        assert_eq!(ns.tcp_buffer_bytes(), TCP_BUFFER_FLOOR);
+        assert_eq!(budget.used(), TCP_BUFFER_FLOOR);
+        assert!(budget.denied() >= 1);
+
+        // 对端确认之后腾出空间，继续写。
+        let sent = drain_segments(&ns, &wg).await;
+        let last = sent
+            .iter()
+            .filter(|seg| !seg.payload.is_empty())
+            .max_by_key(|seg| seg.end().0)
+            .expect("data segments");
+        ns.push_rx_packet(peer_segment(last, TcpControl::None, PEER_SEQ));
+        drain_segments(&ns, &wg).await;
+        assert!(conn.try_send(&big).unwrap() > 0);
+        assert_eq!(ns.tcp_buffer_bytes(), TCP_BUFFER_FLOOR);
+    }
+
+    /// `readable` 在有数据到达时返回，在对端关闭时也返回（随后读到 EOF）。
+    #[tokio::test]
+    async fn readable_resolves_on_data_and_on_close() {
+        let (ns, wg) = test_netstack_and_tunnel(None).await;
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let conn = Arc::new(establish(&ns, &wg, addr).await);
+        // 让对端的 ACK 号对得上：先发一个字节拿到我们这边的序列号。
+        assert_eq!(conn.try_send(b"x").unwrap(), 1);
+        let data = drain_segments(&ns, &wg)
+            .await
+            .into_iter()
+            .find(|seg| !seg.payload.is_empty())
+            .expect("data segment");
+
+        let waiting = {
+            let conn = conn.clone();
+            tokio::spawn(async move { conn.readable().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "没有数据时 readable 不应返回");
+
+        ns.push_rx_packet(peer_segment_with(&data, TcpControl::Psh, PEER_SEQ, b"hi"));
+        drain_segments(&ns, &wg).await;
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("readable must resolve once data arrived")
+            .unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(conn.try_recv(&mut buf).unwrap(), 2);
+
+        let waiting = {
+            let conn = conn.clone();
+            tokio::spawn(async move { conn.readable().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        ns.push_rx_packet(peer_segment(&data, TcpControl::Fin, PEER_SEQ + 2));
+        drain_segments(&ns, &wg).await;
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("readable must resolve once the peer closed")
+            .unwrap();
+        assert_eq!(conn.try_recv(&mut buf).unwrap(), 0);
+        assert!(!conn.may_recv());
+    }
+
     /// 上传方向的丢包恢复依赖这两个 socket 选项（来自 `vendor/smoltcp` 的补丁）。
     /// 少了任何一个，丢包后的上传都会明显变慢：没有 RTO 下限时每次超时至少停
     /// 1 秒；不整体重发时随机丢包的链路上每个往返只能补一个洞。
@@ -2603,17 +2904,34 @@ mod connect_leak_tests {
     /// 孤儿队列有上限：超过上限时最老的被直接移除，内存占用有界。
     #[tokio::test]
     async fn orphan_queue_is_bounded() {
-        let (ns, wg) = test_netstack_with_shards(None, 1).await;
+        let (_, wg) = test_netstack_with_shards(None, 1).await;
+        let cap = 32;
+        let ns = NetStack::with_orphan_cap(wg.clone(), cap);
         let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
         let mut conns = Vec::new();
-        for _ in 0..MAX_ORPHANS_PER_SHARD + 8 {
+        for _ in 0..cap + 8 {
             conns.push(establish(&ns, &wg, addr).await);
         }
         // 不 poll：没有任何 FIN 会被发出或确认，等价于隧道失联。
         drop(conns);
-        assert_eq!(ns.orphan_count(), MAX_ORPHANS_PER_SHARD);
-        assert_eq!(ns.socket_count(), MAX_ORPHANS_PER_SHARD);
-        assert_eq!(tcp_socket_counter(&ns), MAX_ORPHANS_PER_SHARD);
+        assert_eq!(ns.orphan_count(), cap);
+        assert_eq!(ns.socket_count(), cap);
+        assert_eq!(tcp_socket_counter(&ns), cap);
+    }
+
+    /// 孤儿占着本地端口，合计上限不随 shard 数放大。
+    #[test]
+    fn orphan_cap_is_shared_between_shards() {
+        assert_eq!(orphans_per_shard(1), MAX_ORPHANS_TOTAL);
+        assert_eq!(orphans_per_shard(8), MAX_ORPHANS_TOTAL / 8);
+        assert_eq!(orphans_per_shard(64), MAX_ORPHANS_TOTAL / 64);
+        assert_eq!(orphans_per_shard(MAX_SHARDS), MIN_ORPHANS_PER_SHARD);
+        for shards in 1..=MAX_SHARDS {
+            assert!(
+                orphans_per_shard(shards) * shards
+                    <= MAX_ORPHANS_TOTAL.max(shards * MIN_ORPHANS_PER_SHARD)
+            );
+        }
     }
 }
 
@@ -2681,6 +2999,14 @@ mod shard_unit_tests {
         assert_eq!(resolve_shard_count(1), 1);
         assert_eq!(resolve_shard_count(5), 5);
         assert_eq!(resolve_shard_count(1_000), MAX_SHARDS);
+
+        // 按并发上限选：每个 shard 不超过 256 条，不少于按核数选出来的数。
+        let auto = resolve_shard_count(0);
+        assert_eq!(shards_for_connections(0), auto);
+        assert_eq!(shards_for_connections(1024), auto.max(4));
+        assert_eq!(shards_for_connections(4096), auto.max(16));
+        assert_eq!(shards_for_connections(30_000), 118);
+        assert_eq!(shards_for_connections(1_000_000), MAX_SHARDS);
         let auto = resolve_shard_count(0);
         assert!((1..=AUTO_MAX_SHARDS).contains(&auto));
     }

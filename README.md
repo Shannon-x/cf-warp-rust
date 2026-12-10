@@ -12,11 +12,28 @@
 - **SIGTERM/SIGINT 优雅停机**，所有子任务响应 CancellationToken，WireGuard 后台任务正常 abort，无残留。
 - **Prometheus 指标** 暴露在 `/metrics` 端点（默认 `127.0.0.1:9090`）：连接数、流量字节、探针成败、UDP 回压/丢包、隧道重建与活跃 generation、重注册次数、身份轮转次数、活跃 UDP ASSOCIATE 数。
 - **配置变更检测（解析校验，不热应用）** — `config.toml` 改动会被监听并立即重新解析，TOML 语法错或字段错会马上在日志里报告；**但新配置不会自动应用到运行中的进程**，改完后需 `sudo systemctl restart warp-rust` 才生效。`systemd restart` 不会动 `data/account.json`，正在跑的 WARP 凭据/身份轮转状态都会保留。
-- **高并发内存平衡**：默认 MTU 1280（IPv6 最小 MTU，最保守）、256KiB/方向 smoltcp TCP 窗口、64KiB/方向 SOCKS relay buffer；已建立连接和建连请求分别限流，坏线路下的客户端重试不会无界放大 socket buffer。
+- **单实例 3 万条并发连接**（v0.6.0）：连接缓冲按需分配、空闲归还，空闲连接每条约 9 KiB；全部连接共用一份内存预算，预算用完时连接降速而不是多占内存；并发上限按内存自动推算，2 GiB 起就是单实例上限 30000。已建立连接和建连请求分别限流，坏线路下的客户端重试不会无界放大内存占用。详见下文「高并发部署」。
 - **DoS 防护**（v0.1.1）：内置最大并发上限、握手超时、idle 超时、鉴权失败延迟（防暴破），全部可在 `[limits]` 调
 - **开放代理保护**（v0.1.1 + v0.3.2 收紧）：启动前校验，**拒绝**「非 loopback bind + 无 auth」组合启动。可通过 `WARP_RUST_ALLOW_OPEN_PROXY=1` 整体跳过校验（高风险）；**容器场景**还可通过 `WARP_RUST_TRUSTED_HOST_NET=1` 仅放行「容器内 0.0.0.0 + 宿主 `-p 127.0.0.1:...` 限定」这一窄场景。仓库 `scripts/run-docker.sh` / `docker-compose.yml` / `scripts/quickstart.sh` 已默认注入；**裸 `docker run -p 1080:1080 ghcr.io/...` 启动失败**（v0.3.2 BREAKING：必须显式 opt-in，杜绝意外把无鉴权 SOCKS5 挂到宿主 INADDR_ANY）。
 - **DNS 可选隧道隔离**（v0.1.1）：`[dns].mode = "tunnel"` 开启后，Domain ATYP 解析也走 WARP，不再向宿主 DNS 泄漏
 - **多架构发布**：每个 release 自动发布 Docker 镜像（linux/amd64 + linux/arm64）与预编译二进制（Linux x86_64-musl / Linux aarch64-musl / Windows x86_64 / macOS Apple Silicon）。
+
+## v0.6.0：单实例 3 万条并发连接
+
+| 现象 | 根因 | 现在 |
+| --- | --- | --- |
+| 连接数停在一两千条，新连接全部被拒绝 | 每条连接一建立就预分配 320 KiB 缓冲，并发上限只能按内存往小里算，旧的调优脚本还会把它写死在配置里 | 缓冲按需分配，并发上限的自动值 2 GiB 内存起就是 30000 |
+| 内存只涨不落 | 缓冲用过一次就驻留到连接关闭：3 万条连接各传过 160 KiB 后占约 3.9 GiB | 每 2 到 3 秒把缓冲收回到实际用量，空闲连接收回到 0 |
+| 连接越多越慢 | 用户态 TCP 栈每个包都要扫描同一分片里的全部 socket，分片数只跟 CPU 核数走 | 分片数跟随并发上限（约每 256 条连接一个分片） |
+| 大流量连接多了内存不可控 | 每条连接各占各的缓冲，没有总量限制 | 全部连接共用一份缓冲预算（默认内存的 25%），用完后连接降速，不断开 |
+
+**升级后要做的一件事**：配置里写死了 `max_concurrent_connections` 的机器不会自动受益，显式写的值优先。删掉这一行，或者运行下面的脚本（它只做这一件事，并在改动前备份）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh | sudo bash
+```
+
+启动日志里的「容量」一行写着实际生效的并发上限。实测数字和完整说明见下文「高并发部署」和 [CHANGELOG](CHANGELOG.md)。
 
 ## v0.5.0：断线、反复重连、高并发卡死的根因修复
 
@@ -176,71 +193,104 @@ v0.4.0 的重点是解决“DNS 已经解析成功，但新连接仍然反复 TC
 
 ## 高并发部署（机场 / 多用户节点）
 
-默认配置面向个人使用。多用户场景下 `max_concurrent_connections` 会成为瓶颈，
-表现为节点超时、测速失败、日志里大量「连接被拒绝：达到 max_concurrent_connections」。
+v0.6.0 起单实例可以承载 3 万条并发 TCP 连接，默认配置在 2 GiB 及以上内存的机器上
+就是这个数，不需要调参数。需要确认的只有三件事：
 
-```bash
-# 按物理内存自动计算并应用（先看会改什么）
-curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh \
-  | sudo bash -s -- --dry-run
+1. **配置里没有写死 `max_concurrent_connections`。** 旧版的调优脚本和部分部署
+   脚本会写死它（常见的是 1024 的倍数），显式写的值优先于自动值。症状是连接数
+   停在某个整数上、日志里大量「连接被拒绝：达到 max_concurrent_connections」。
 
-# 确认后实跑
-curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh \
-  | sudo bash
+   ```bash
+   # 先看会改什么
+   curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh \
+     | sudo bash -s -- --dry-run
 
-# 榨到最大并发（每连接内存再减半，单连接吞吐相应减半）
-curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh \
-  | sudo bash -s -- --profile max-conn
-```
+   # 把并发上限交还给自动值并重启服务（改动前备份，起不来自动回滚）
+   curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts/tune-concurrency.sh \
+     | sudo bash
+   ```
 
-### 默认值已按内存自适应
+2. **文件描述符够用。** 每条连接占一个描述符。程序启动时会把软上限提到硬上限，
+   一键安装脚本的 systemd 单元是 `LimitNOFILE=65535`，足够 3 万条。自己写的
+   systemd 单元或 Docker 需要保证硬上限不低于「并发上限 + 512」
+   （Docker：`--ulimit nofile=65535:65535`）。不够时程序会把并发上限收紧到放得下
+   的数，并在日志里说明。
+3. **看启动日志确认。** 有一行写着实际生效的值：
 
-v0.4.8 起 `max_concurrent_connections` 不写死：留空时按「连接缓冲不超过物理内存
-50%」推算，范围 1024..16384。v0.5.2 起推算用的是配置里**实际的** buffer 尺寸
-（此前固定按默认的 128KiB / 32KiB 算，buffer 写成 256KiB 而并发留空时会被内存护栏
-拒绝启动），并且连同建连阶段的 buffer 一起不超过物理内存的 75%：自动算出来的值
-在任何内存规模的机器上都能启动，小内存机器上会低于 1024。下表是默认 buffer 下的值：
+   ```text
+   INFO 容量：并发上限、连接缓冲的内存预算、协议栈分片数 max_concurrent=30000 buffer_memory_mb=1024 tcp_buffer_kib=128 netstack_shards=118 nofile=65535
+   ```
 
-| 物理内存 | 默认并发 | 备注 |
+### 内存怎么算
+
+内存分成两部分：
+
+- **每条连接的固定开销**：空闲连接实测约 9 KiB（socket 结构和转发任务），不随
+  流量变化。3 万条空闲连接约 260 MiB。
+- **缓冲**：只有正在传数据的连接才占，按 4 KiB 起、每次翻倍长到
+  `tcp_buffer_size`（默认每个方向 128 KiB），停下来 2 到 3 秒后收回。全部连接的
+  缓冲合计不超过 `[limits] buffer_memory_mb`。
+
+预算用完时，新的增长请求被拒绝，连接退到每个方向 4 KiB 的保底继续工作：通告给
+对端的 TCP 窗口变小，对端自己慢下来。连接不会断，内存也不会再涨。
+`warp_rust_buffer_memory_denied_total` 持续增长就说明预算偏小。
+
+不写这两项时的自动值（内存指物理内存和 cgroup 上限里较小的那个，容器的
+`--memory`、systemd 的 `MemoryMax=` 都会被考虑）：
+
+| 内存 | 并发上限 | 缓冲预算 |
 | --- | --- | --- |
-| 1 GiB | 1638 | |
-| 2 GiB | 3276 | |
-| 4 GiB | 6553 | |
-| 8 GiB | 13107 | 默认即超过 1 万 |
-| 16 GiB+ | 16384 | 配置层上限 |
+| 512 MiB | 约 7600 | 128 MiB |
+| 1 GiB | 约 15000 | 256 MiB |
+| 2 GiB | 30000 | 512 MiB |
+| 4 GiB | 30000 | 1 GiB |
+| 8 GiB 及以上 | 30000 | 内存的 25% |
 
-启动日志的 `SOCKS5 listening` 那行会打印实际生效的值。想钉死就在
-`[limits]` 里显式写一个数。下面的脚本用于**超出自适应值**的场景（用更小的
-buffer 换更高并发）。
+- 并发上限 = `内存 × 35% ÷ 24 KiB`，最高 30000。24 KiB 是每条连接固定开销的
+  上限估计：空闲时的 9 KiB，加上预算用完后仍然保证的收发缓冲保底。
+- 缓冲预算 = 内存的 25%；和「并发上限 × 24 KiB」合计不超过内存的 75%，最少
+  16 MiB。
+- 两项都可以显式写。`并发上限 × 24 KiB + 缓冲预算` 达到物理内存的 80% 时程序
+  拒绝启动。
+- 内核为客户端一侧的 socket 分配的内存不在这个预算里。
 
-### 容量怎么算
+`tcp_buffer_size` / `relay_buffer_size` 现在只决定单条连接最多能用多少缓冲
+（也就是单条连接的最高速度，约为 `tcp_buffer_size ÷ RTT`），不再决定每条连接
+占多少内存。此前为了多放连接而调小过它们的，可以调回默认值，上面的脚本会把旧版
+`--profile max-conn` 写下的值恢复。
 
-每条**已建立**连接实打实占用 `2 × tcp_buffer_size + 2 × relay_buffer_size` 物理内存
-（smoltcp 的 buffer 在 socket 创建时就 `vec![0u8; N]` 预分配，不是按需增长）：
+### 实测
 
-| 档位 | 每连接 | 4 GiB 机器可支撑 | 单连接吞吐 @150ms RTT |
-| --- | --- | --- | --- |
-| balanced（默认） | 320 KiB | ~6100 | ~7 Mbps |
-| max-conn | 160 KiB | ~12200 | ~3.5 Mbps |
+4 核 16 GiB 的测试机，对端是本机的 wireguard-go，目标是本机的回显服务。不经过
+真实的 Cloudflare 线路，数字只用于新旧对比。
 
-测速看的是多线程总带宽（通常 8-16 线程），所以 `max-conn` 对测速成绩的影响远小于
-连接被拒。
+用户态协议栈一层，30000 条连接：
 
-### 硬上限：单实例 32768 条
+| | v0.5.3 | v0.6.0 |
+| --- | --- | --- |
+| 全部建立后空闲 | 约 300 MiB | 37 MiB |
+| 每条连接传 160 KiB 之后再空闲 | 约 3.9 GiB，不归还 | 约 40 MiB |
+| 30000 个 4 KiB 请求 | 26.5 秒（CPU 61.6 秒） | 3.5 秒（CPU 7.6 秒） |
+| 每条连接各传 160 KiB | 229 秒 | 约 45 秒 |
+| 8 条连接同时大流量 | 212 Mbit/s | 约 1100 Mbit/s |
 
-netstack 的 ephemeral 端口池固定 **32768** 个，这是单实例并发 TCP 连接的架构天花板，
-配置调不动。而且 netstack 是一把全局锁 + 单线程 poll loop，实测锁内耗时随连接数
-线性增长：
+完整的 SOCKS5 路径（发布用的 musl 构建），19000 条连接（测试机每个进程最多 2 万
+个描述符）：全部建立后空闲 164 MiB，每条各传 160 KiB 期间最高 358 MiB，传完回到
+166 MiB，全部关闭后 23 MiB；8 条连接同时大流量 1141 Mbit/s；没有失败的请求。
 
-| 并发连接 | 单轮锁内耗时 |
-| --- | --- |
-| 1024 | 35 µs |
-| 4096 | 58 µs |
-| 8192 | 118 µs |
+### 硬上限：单实例 30000 条
 
-**几万并发的正解是多实例**：单机跑多个 warp-rust，各自监听不同端口、各自独立的
-WARP 隧道，前面用 V2bX 多 outbound 或 nginx stream 做负载均衡。每实例 6000-8000 条，
-锁竞争分散到多个进程。盯 `warp_rust_ephemeral_port_exhausted_total`，非零就说明该拆了。
+用户态 TCP 栈有 **32768** 个本地端口，每条连接占一个，建连阶段的备选连接和刚关闭、
+还在收尾的连接也各占一个，所以并发上限最高 30000，配置调不动。
+
+**更多连接需要多实例**：单机运行多个 warp-rust，各自监听不同端口、各自独立的
+WARP 账户和隧道，前面用 V2bX 多 outbound 或 nginx stream 做负载均衡，N 个实例
+就是 N × 30000 条。每个实例是一条独立的 WireGuard 隧道，总带宽也随实例数增加。
+盯 `warp_rust_ephemeral_port_exhausted_total`，非零就说明该加实例了。
+
+连接数上万之后还要看内核一侧：客户端到代理的每条 TCP 连接在内核里也有一个
+socket；机器上开着 conntrack 的话，`net.netfilter.nf_conntrack_max` 要高于预期的
+连接数。
 
 ## ⚡️ 一行命令安装（Linux + systemd 服务器，最推荐）
 
@@ -514,11 +564,12 @@ cargo build --release
 | `[warp]` | `refresh_interval` | 周期刷新 WireGuard 配置的间隔。默认 24h |
 | `[warp]` | `register_cooldown` | 两次重注册之间的最小间隔。默认 10m |
 | `[warp]` | `mtu` | WireGuard 隧道 MTU。默认 1280（IPv6 最小 MTU，最保守，wgcf 同）；确认路径 MTU 足够时可上调，范围 576..=1420 |
-| `[warp]` | `tcp_buffer_size` | smoltcp TCP 单向窗口。默认 131072；每连接约占 2 倍内存 |
+| `[warp]` | `tcp_buffer_size` | 每条连接每个方向的 TCP 缓冲上限，也是通告给对端的最大窗口。默认 131072。v0.6.0 起缓冲按需分配，它只决定单条连接最多用多少 |
 | `[warp]` | `reserved_bytes` | v0.5.0：在 WireGuard 报文头携带 WARP `client_id`（即其它客户端配置里的 `reserved`）。默认 `true` |
-| `[warp]` | `netstack_shards` | v0.5.0：用户态网络栈分片数。默认 `0` = 按 CPU 核数自动选择（上限 8） |
-| `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 按内存和 buffer 自适应 / 512 |
-| `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向 relay buffer。默认 32768 |
+| `[warp]` | `netstack_shards` | v0.5.0：用户态网络栈分片数。默认 `0` = 自动：v0.6.0 起按并发上限推算（约每 256 条连接一个分片，不少于按 CPU 核数算出的值，上限 256） |
+| `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 按内存自动推算（2 GiB 起为 30000，范围 1..=30000）/ 512 |
+| `[limits]` | `buffer_memory_mb` | v0.6.0：全部连接的收发缓冲和中继缓冲合计最多占用的内存（MiB）。默认 `0` = 自动（内存的 25%）。用完后连接降速，不断开 |
+| `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向中继缓冲的大小。默认 32768。v0.6.0 起只在有数据要转发时才占用 |
 | `[limits]` | `relay_close_grace` | v0.3.2：双向 relay 中一侧退出后给对端的优雅窗口；超时 abort 兜底。默认 `500ms` |
 | `[limits]` | `connect_timeout` / `happy_eyeballs_delay` | 全候选总超时与错峰拨号间隔 |
 | `[limits]` | `max_dial_candidates` / `max_parallel_dials` | 每个目标的候选数和同时在飞拨号硬上限 |
@@ -673,7 +724,11 @@ curl -f http://127.0.0.1:9090/livez
 | `warp_rust_probe_success_total` / `probe_failure_total` | counter | 健康探针成败数 |
 | `warp_rust_dial_attempt_total` / `dial_failure_total` / `dial_timeout_total` | counter | 多候选拨号尝试、失败与整体超时 |
 | `warp_rust_tunnel_rebuild_total` | counter | 隧道重建数（自愈触发） |
-| `warp_rust_ephemeral_port_exhausted_total{proto}` | counter | netstack ephemeral 端口池耗尽次数。端口池固定 32768，是**单实例并发 TCP 连接的架构天花板**；这个指标非零说明调大 `max_concurrent_connections` 已无济于事，需要拆多实例 |
+| `warp_rust_ephemeral_port_exhausted_total{proto}` | counter | netstack ephemeral 端口池耗尽次数。端口池固定 32768，是**单实例并发 TCP 连接的架构天花板**；这个指标非零说明需要拆多实例 |
+| `warp_rust_max_concurrent_connections` | gauge | v0.6.0：实际生效的并发上限（配置值或自动值，描述符不够时是收紧后的值） |
+| `warp_rust_buffer_memory_bytes` / `warp_rust_buffer_memory_limit_bytes` | gauge | v0.6.0：连接缓冲当前占用的内存 / 缓冲预算。前者长期贴着后者说明预算偏小 |
+| `warp_rust_buffer_memory_denied_total` | counter | v0.6.0：因预算用完而被拒绝的缓冲增长次数。偶尔增长正常；持续增长说明大流量连接在被限速，需要加内存或调大 `buffer_memory_mb` |
+| `warp_rust_relay_buffer_small_total` | counter | v0.6.0：预算用完时，中继改用 4 KiB 保底缓冲的次数 |
 | `warp_rust_handshake_stale_total` | counter | WireGuard 会话超过 180s 未成功握手、被判定不健康的次数。活跃会话每 ~120s 重握手，持续增长说明隧道会话反复失效 |
 | `warp_rust_egress_degraded_total` | counter | 「拨号探针通过、但业务出口成功率低于 20%」这类选择性故障被判定的次数。**持续增长意味着探针目标可达而业务目标不可达**——要么出口被对端选择性屏蔽，要么 `health.targets` 选得不能代表业务路径 |
 | `warp_rust_conns_rejected_log_suppressed_total` | counter | 达到连接上限被拒的连接中，因日志限速未单独打印的条数。与 `conns_rejected_total` 一起看可还原真实过载规模 |
@@ -698,10 +753,10 @@ curl -f http://127.0.0.1:9090/livez
 
 ### 内存 / CPU 速查
 
-> 内存泄漏自查（v0.3.3+）：抓 `warp_rust_netstack_sockets_active`，它应稳定贴合活跃连接数。
-> 若它随时间单调上升而并发连接数平稳，说明有 socket 未释放——v0.3.3 已修复 `TcpConnection::connect`
-> 在失败/取消路径上泄漏 `2×tcp_buffer_size` 的 socket buffer，升级即可。每条 TCP 连接稳态占用约
-> `2×tcp_buffer_size`（默认 128KiB → 256KiB），另加两方向 relay buffer（默认共 64KiB）。
+> 内存自查：`warp_rust_netstack_sockets_active` 应稳定贴合活跃连接数，它随时间单调上升而并发
+> 连接数平稳说明有 socket 未释放。v0.6.0 起每条空闲连接约 9 KiB；正在传数据的连接另占缓冲，
+> 合计看 `warp_rust_buffer_memory_bytes`，上限是 `warp_rust_buffer_memory_limit_bytes`。
+> 进程 RSS 约等于「连接数 × 9 KiB + 缓冲占用」再加几十 MiB 的基础占用。
 
 ```bash
 # systemctl 自带（最简单）
@@ -760,6 +815,7 @@ sudo journalctl -u warp-rust --since '5 min ago' | grep -E 'fallback UDP port|HA
   netstack 已支持有界 IPv4 IP 分片/重组，IPv4 UDP payload 上限为 8164 bytes；smoltcp
   尚不能发送 IPv6 分片，所以 IPv6 UDP payload 上限为 `MTU - 48`（默认 MTU 1280 时为
   1232 bytes），超限会明确报错并计入 `packet_too_large`，不会静默丢包。
+- **单实例最多 30000 条并发 TCP 连接。** 用户态 TCP 栈只有 32768 个本地端口。需要更多请运行多个实例，见「高并发部署」。
 - **许可证。** 本二进制链接了两个 GPL-3.0 crate（`warp-wireguard-gen` 与本地 fork 的 `wireguard-netstack`），因此最终二进制为 **GPL-3.0-or-later**。详见 `LICENSE` 与 [SECURITY.md](SECURITY.md)。
 
 ## 代码结构
@@ -772,10 +828,12 @@ src/
 ├── error.rs                 跨模块统一 Error 类型
 ├── telemetry.rs             tracing-subscriber 初始化
 ├── signals.rs               SIGTERM/SIGINT → CancellationToken
+├── fdlimit.rs               启动时提高文件描述符上限，不够时收紧并发上限
 ├── tunnel.rs                ArcSwap<ManagedTunnel>；提供 dial_tcp / bind_udp
 ├── proxy/
 │   ├── mod.rs
 │   ├── tcp.rs               SOCKS5 CONNECT（并分派 UDP ASSOCIATE）
+│   ├── relay_buf.rs         中继缓冲池：有数据时才取用，计入共用的内存预算
 │   └── udp.rs               SOCKS5 UDP 数据转发：拆/装包并走隧道
 ├── warp/
 │   ├── account.rs           注册 / 刷新 / 重注册（带冷却）
@@ -788,12 +846,15 @@ src/
 └── metrics.rs               Prometheus exporter + axum /metrics 端点
 
 vendor/
-└── wireguard-netstack/      上游 fork：新增 smoltcp UDP socket 暴露（见 Cargo.toml）
+├── wireguard-netstack/      上游 fork：新增 smoltcp UDP socket 暴露、分片、弹性缓冲（见 Cargo.toml）
+├── warp-wireguard-gen/      上游 fork：API 解析 IPv6 字段
+└── smoltcp/                 上游 0.14.0 加丢包恢复补丁和按需分配的 TCP 缓冲（见其 README）
 
 scripts/
 ├── quickstart.sh            一键交互式启动
 ├── run-binary.sh            一键二进制启动（参数化）
-└── run-docker.sh            一键容器启动（参数化）
+├── run-docker.sh            一键容器启动（参数化）
+└── tune-concurrency.sh      把配置里写死的并发上限交还给自动值（v0.6.0 改写）
 
 .github/workflows/
 ├── ci.yml                   fmt + clippy + test + release build

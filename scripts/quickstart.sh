@@ -123,7 +123,7 @@ bind = "127.0.0.1:9090"
 enabled = true
 
 [limits]
-# max_concurrent_connections 留空：按物理内存和实际 buffer 自适应。
+# max_concurrent_connections 留空：按内存自动推算（2 GiB 起为 30000）。
 max_pending_dials = 512
 handshake_timeout = "10s"
 connect_timeout = "8s"
