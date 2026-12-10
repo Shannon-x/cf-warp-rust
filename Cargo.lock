@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "warp-rust"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2971,6 +2971,7 @@ dependencies = [
  "notify",
  "parking_lot 0.13.0",
  "rand 0.10.5",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

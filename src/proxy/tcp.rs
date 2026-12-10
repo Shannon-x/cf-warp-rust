@@ -19,6 +19,7 @@ use crate::metrics::{
     M_CONNS_REJECTED_UNHEALTHY, M_DIAL_ATTEMPT, M_DIAL_FAILURE, M_DIAL_TIMEOUT,
     M_HANDSHAKE_TIMEOUT, M_IDLE_TIMEOUT, M_UDP_ASSOCIATES_ACTIVE,
 };
+use crate::proxy::relay_buf::{RelayBuffer, RelayBufferPool};
 use crate::proxy::udp;
 use crate::tunnel::{Tunnel, TunnelTcpConnection};
 use fast_socks5::server::Socks5ServerProtocol;
@@ -145,16 +146,16 @@ pub async fn serve(
     healthy: Arc<AtomicBool>,
     egress: Arc<EgressStats>,
     families: Arc<FamilySelector>,
+    buffers: Arc<RelayBufferPool>,
     cancel: CancellationToken,
 ) -> Result<()> {
     // 并发上限默认按物理内存自适应，不同机器上算出来的值不一样——必须打出来，
     // 否则运维无从知道当前到底放行多少并发，也没法判断拒绝是不是上限造成的。
-    let per_conn_kib = (limits.relay_buffer_size * 2) / 1024;
     info!(
         addr = %cfg.bind,
         max_concurrent = limits.max_concurrent_connections,
         max_pending_dials = limits.max_pending_dials,
-        relay_buffer_kib_per_conn = per_conn_kib,
+        relay_buffer_kib = limits.relay_buffer_size / 1024,
         handshake_timeout = ?limits.handshake_timeout,
         connect_timeout = ?limits.connect_timeout,
         idle_timeout = ?limits.idle_timeout,
@@ -227,13 +228,14 @@ pub async fn serve(
                 let egress = egress.clone();
                 let families = families.clone();
                 let dial_semaphore = dial_semaphore.clone();
+                let buffers = buffers.clone();
                 let parent_cancel = cancel.clone();
                 connections.spawn(async move {
                     // permit 在 task 退出时自动 release
                     let _permit = permit;
                     if let Err(e) = handle(
                         stream, peer, server_ip, tunnel, resolver, auth, limits, healthy,
-                        egress, families, dial_semaphore, parent_cancel,
+                        egress, families, dial_semaphore, buffers, parent_cancel,
                     )
                     .await
                     {
@@ -258,6 +260,7 @@ async fn handle(
     egress: Arc<EgressStats>,
     families: Arc<FamilySelector>,
     dial_semaphore: Arc<Semaphore>,
+    buffers: Arc<RelayBufferPool>,
     parent_cancel: CancellationToken,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
@@ -401,7 +404,7 @@ async fn handle(
         client,
         upstream,
         limits.idle_timeout,
-        limits.relay_buffer_size,
+        buffers,
         limits.relay_close_grace,
     )
     .await?;
@@ -758,10 +761,13 @@ async fn relay_with_idle_timeout(
     client: TcpStream,
     upstream: TunnelTcpConnection,
     idle: Duration,
-    buf_size: usize,
+    buffers: Arc<RelayBufferPool>,
     grace: Duration,
 ) -> Result<(u64, u64)> {
-    let (mut client_r, mut client_w) = tokio::io::split(client);
+    // into_split 给出的读半边有 readable / try_read，可以等到真有数据再拿缓冲。
+    let (client_r, mut client_w) = client.into_split();
+    let send_buffers = buffers.clone();
+    let recv_buffers = buffers;
     let upstream = Arc::new(upstream);
     let up_for_send = upstream.clone();
     let up_for_recv = upstream;
@@ -803,29 +809,36 @@ async fn relay_with_idle_timeout(
     let up_bytes_t = up_bytes.clone();
     let down_bytes_t = down_bytes.clone();
 
+    // 两个方向都只在有数据可读时才占一块中继缓冲（见 `relay_buf` 模块）：
+    // 数据源源不断时一直拿着同一块，读不到数据时先还回去再等。
+
     // client → upstream
     let send = tokio::spawn(async move {
-        let mut buf = vec![0u8; buf_size];
+        let mut buf: Option<RelayBuffer> = None;
         loop {
-            tokio::select! {
-                biased;
-                _ = send_token.cancelled() => break,
-                r = client_r.read(&mut buf) => {
-                    let n = match r {
-                        Ok(n) => n,
-                        Err(_) => break, // 读出错（含对端 reset）
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if up_for_send.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                    up_bytes_t.fetch_add(n as u64, Ordering::Relaxed);
-                    send_activity.notify_one();
-                }
+            if send_token.is_cancelled() {
+                break;
             }
+            match wait_ready(client_r.readable(), &send_token, || buf = None).await {
+                Some(Ok(())) => {}
+                // 被取消，或 socket 出错
+                _ => break,
+            }
+            let chunk = buf.get_or_insert_with(|| send_buffers.get());
+            let n = match client_r.try_read(chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // readable 允许误报；回去重新等
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break, // 读出错（含对端 reset）
+            };
+            if up_for_send.write_all(&chunk[..n]).await.is_err() {
+                break;
+            }
+            up_bytes_t.fetch_add(n as u64, Ordering::Relaxed);
+            send_activity.notify_one();
         }
+        drop(buf);
         // 关 upstream 写半边——让对端 recv read 立刻拿到 0
         up_for_send.shutdown();
         send_token.cancel();
@@ -833,27 +846,37 @@ async fn relay_with_idle_timeout(
 
     // upstream → client
     let recv = tokio::spawn(async move {
-        let mut buf = vec![0u8; buf_size];
+        let mut buf: Option<RelayBuffer> = None;
         loop {
-            tokio::select! {
+            if recv_token.is_cancelled() {
+                break;
+            }
+            match wait_ready(up_for_recv.readable(), &recv_token, || buf = None).await {
+                Some(Ok(())) => {}
+                // 被取消，或隧道这一代已经退休
+                _ => break,
+            }
+            let chunk = buf.get_or_insert_with(|| recv_buffers.get());
+            // readable 之后这次读通常立刻返回（有数据，或者 EOF）。仍然和取消
+            // 一起等：万一它要等，取消时也能马上退出。
+            let n = tokio::select! {
                 biased;
                 _ = recv_token.cancelled() => break,
-                r = up_for_recv.read(&mut buf) => {
-                    let n = match r {
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if client_w.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                    down_bytes_t.fetch_add(n as u64, Ordering::Relaxed);
-                    recv_activity.notify_one();
-                }
+                r = up_for_recv.read(chunk) => match r {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            if n == 0 {
+                break;
             }
+            if client_w.write_all(&chunk[..n]).await.is_err() {
+                break;
+            }
+            down_bytes_t.fetch_add(n as u64, Ordering::Relaxed);
+            recv_activity.notify_one();
         }
+        drop(buf);
         // 关 client 写半边——让对端 send 的 client_r.read 立刻拿到 0
         let _ = client_w.shutdown().await;
         recv_token.cancel();
@@ -872,6 +895,27 @@ async fn relay_with_idle_timeout(
         up_bytes.load(Ordering::Relaxed),
         down_bytes.load(Ordering::Relaxed),
     ))
+}
+
+/// 等 `ready` 完成。它不能立刻完成时先调用 `before_waiting`（中继任务在这里
+/// 归还缓冲）再等；等待期间被取消则返回 `None`。
+async fn wait_ready<F: std::future::Future>(
+    ready: F,
+    cancel: &CancellationToken,
+    before_waiting: impl FnOnce(),
+) -> Option<F::Output> {
+    tokio::pin!(ready);
+    tokio::select! {
+        biased;
+        output = &mut ready => return Some(output),
+        _ = std::future::ready(()) => {}
+    }
+    before_waiting();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        output = &mut ready => Some(output),
+    }
 }
 
 /// 等任一 JoinHandle 完成；之后给对端 `grace`，到点再 abort 并 await 回收。

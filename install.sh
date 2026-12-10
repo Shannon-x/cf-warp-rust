@@ -504,11 +504,28 @@ retune_legacy_limits() {
     # 只报实际发生的改动：被用户手动定制过的项不会出现在上面的清单里，
     # 这里不能笼统地说「1024 → 4096」。
     ok "上述并发限流项已升级为 v0.4.7 默认值（未列出的项是你自定义的，保持不动）"
-    info "需要更高并发（按内存自动计算，最高 16384）请再跑："
-    echo "      curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/tune-concurrency.sh | sudo bash"
   else
     info "并发限流已是自定义值或新默认值，未改动"
   fi
+
+  # v0.6.0：连接缓冲按需分配，并发上限的自动值 2 GiB 内存起就是 30000。配置里
+  # 仍然写死的值（旧版 tune-concurrency.sh 或部署脚本写的，常见的是 2048 这样的
+  # 数）优先于自动值，升级后会继续卡在旧数字上。这里不替用户改——它也可能是
+  # 有意设的——只把情况和一行命令说清楚。
+  cur="$(read_toml_key "$file" limits max_concurrent_connections || true)"
+  if [ -n "$cur" ] && version_at_least "${VERSION#v}" "0.6.0"; then
+    warn "配置里写死了 max_concurrent_connections = ${cur}，它优先于自动值。"
+    warn "v0.6.0 起自动值按内存推算（2 GiB 起为 30000）。想改用自动值请运行："
+    echo "      curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/tune-concurrency.sh | sudo bash"
+  fi
+}
+
+# 版本号比较：$1 >= $2（纯数字的 x.y.z；认不出来时按「不满足」处理）。
+version_at_least() {
+  case "$1" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
 }
 
 # ── 操作：status ────────────────────────────────────────────────────────────
@@ -698,10 +715,12 @@ bind = "127.0.0.1:9090"
 enabled = false
 
 [limits]
-# max_concurrent_connections 不写死：留空时 warp-rust 按物理内存和实际配置的
-# buffer 自适应（约 内存×50% ÷ 每连接占用，范围 1024..16384），换机器/加内存自动跟上。
-# 想钉死某个值就取消下面这行的注释：
+# max_concurrent_connections 不写死：留空时按内存自动推算（内存 × 35% ÷ 24KiB，
+# 2 GiB 起就是单实例上限 30000），换机器/加内存自动跟上。
+# 想钉死某个值就取消下面这行的注释（范围 1..=30000）：
 # max_concurrent_connections = 8192
+# 全部连接的缓冲合计最多占用的内存（MiB）。留空时取内存的 25%。
+# buffer_memory_mb = 1024
 max_pending_dials = 512
 handshake_timeout = "10s"
 connect_timeout = "8s"

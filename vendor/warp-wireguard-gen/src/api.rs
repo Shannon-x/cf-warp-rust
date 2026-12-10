@@ -301,6 +301,7 @@ async fn get_config_with_client_id(
         // 注册时保存的值。
         reserved: client_id.or(credentials.client_id),
         netstack_shards: None,
+        tcp_buffer_budget: None,
     };
 
     Ok((config, client_id))

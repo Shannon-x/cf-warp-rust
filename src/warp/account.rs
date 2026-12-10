@@ -18,7 +18,17 @@ use tracing::{debug, info, warn};
 use warp_wireguard_gen::{
     delete_registration, get_config, register, RegistrationOptions, WarpCredentials,
 };
-use wireguard_netstack::WireGuardConfig;
+use wireguard_netstack::{BufferBudget, WireGuardConfig};
+
+/// 不属于 `[warp]` 配置段、但每条隧道都要带上的传输参数。由完整配置推算一次，
+/// 之后所有隧道（首次连接、原地重连、换号、换代）共用。
+#[derive(Clone, Default)]
+pub struct TransportTuning {
+    /// 用户态 TCP 栈的分片数（已按并发上限推算，不为 0）。
+    pub netstack_shards: usize,
+    /// 全部连接共用的缓冲内存预算。换代时新旧隧道同时存在，所以必须是同一个。
+    pub buffer_budget: Option<BufferBudget>,
+}
 
 /// 持久化文件的形状
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +55,7 @@ pub struct AccountCandidate {
 
 pub struct AccountManager {
     cfg: WarpConfig,
+    tuning: TransportTuning,
     /// 锁定一切会改 `account.json` 或调 WARP API 的操作，确保注册冷却被严格遵守
     api_lock: Mutex<()>,
     /// 内存中的最近重注册尝试。候选隧道握手失败时不会覆盖旧
@@ -53,9 +64,10 @@ pub struct AccountManager {
 }
 
 impl AccountManager {
-    pub fn new(cfg: WarpConfig) -> Self {
+    pub fn new(cfg: WarpConfig, tuning: TransportTuning) -> Self {
         Self {
             cfg,
+            tuning,
             api_lock: Mutex::new(()),
             last_register_attempt: ParkingMutex::new(None),
         }
@@ -68,7 +80,8 @@ impl AccountManager {
     fn apply_transport_tuning(&self, wg_config: &mut WireGuardConfig) {
         wg_config.mtu = Some(self.cfg.mtu);
         wg_config.tcp_buffer_size = Some(self.cfg.tcp_buffer_size);
-        wg_config.netstack_shards = Some(self.cfg.netstack_shards);
+        wg_config.netstack_shards = Some(self.tuning.netstack_shards);
+        wg_config.tcp_buffer_budget = self.tuning.buffer_budget.clone();
         if !self.cfg.reserved_bytes {
             wg_config.reserved = None;
         }
@@ -83,7 +96,7 @@ impl AccountManager {
             mtu = self.cfg.mtu,
             tcp_buffer_size = self.cfg.tcp_buffer_size,
             reserved_bytes = wg_config.reserved.is_some(),
-            netstack_shards = self.cfg.netstack_shards,
+            netstack_shards = self.tuning.netstack_shards,
             "effective tunnel transport tuning"
         );
     }

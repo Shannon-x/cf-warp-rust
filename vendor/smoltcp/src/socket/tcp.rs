@@ -1345,6 +1345,29 @@ impl<'a> Socket<'a> {
         self.tx_buffer.capacity()
     }
 
+    /// [cf-warp-rust] Return the memory the two buffers hold right now, in octets.
+    ///
+    /// Differs from the sum of the capacities only for elastic buffers, see
+    /// [`SocketBuffer::elastic`].
+    pub fn buffer_allocated(&self) -> usize {
+        self.rx_buffer.allocated() + self.tx_buffer.allocated()
+    }
+
+    /// [cf-warp-rust] Shrink elastic buffers to what they needed since the
+    /// previous call, and return the number of octets freed. An idle socket
+    /// ends up holding no buffer memory at all.
+    ///
+    /// Meant to be called every few seconds. Fixed buffers are left alone.
+    pub fn trim_buffers(&mut self) -> usize {
+        let mut freed = self.tx_buffer.trim();
+        // Out-of-order data sits past the end of the enqueued octets, where
+        // trimming would cut it off. Wait until the holes are filled.
+        if self.assembler.is_empty() {
+            freed += self.rx_buffer.trim();
+        }
+        freed
+    }
+
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
@@ -1891,6 +1914,25 @@ impl<'a> Socket<'a> {
 
                     // the checks done above imply this.
                     debug_assert!(overlap_start <= overlap_end);
+
+                    // [cf-warp-rust] An elastic receive buffer grows when data
+                    // arrives, and is refused more memory once the budget it
+                    // shares with the other sockets is spent. A segment that
+                    // cannot be stored is treated like one that fell outside
+                    // the window: nothing in it is processed, and the ACK sent
+                    // in reply carries the window that can really be stored.
+                    // The remote sends the data again, as it would after a loss.
+                    if overlap_start < overlap_end
+                        && repr.control != TcpControl::Rst
+                        && !self.rx_buffer.reserve(overlap_end - window_start)
+                    {
+                        net_debug!(
+                            "rx buffer: no memory for {} octets at offset {}, will only send an ACK",
+                            overlap_end - overlap_start,
+                            overlap_start - window_start
+                        );
+                        return Some(self.ack_reply(ip_repr, repr));
+                    }
 
                     self.local_rx_last_seq = Some(repr.seq_number);
 
@@ -10366,5 +10408,217 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    // =========================================================================================//
+    // [cf-warp-rust] Tests for elastic buffers.
+    // =========================================================================================//
+
+    #[test]
+    fn test_elastic_buffers_grow_on_use_and_trim_when_idle() {
+        let budget = crate::storage::BufferBudget::new(1 << 20);
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::elastic(64, 0, Some(budget.clone()));
+        s.tx_buffer = SocketBuffer::elastic(64, 0, Some(budget.clone()));
+        assert_eq!(s.buffer_allocated(), 0);
+        assert_eq!(s.send_capacity(), 64);
+        assert_eq!(s.recv_capacity(), 64);
+        assert!(s.can_send());
+
+        assert_eq!(s.send_slice(b"abcdef"), Ok(6));
+        assert_eq!(s.buffer_allocated(), 64);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.buffer_allocated(), 128);
+        assert_eq!(budget.used(), 128);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
+        let mut data = [0; 8];
+        assert_eq!(s.recv_slice(&mut data), Ok(3));
+        assert_eq!(&data[..3], b"xyz");
+
+        // Both buffers were used since the last trim, so they stay.
+        assert_eq!(s.trim_buffers(), 0);
+        // Nothing happened since: everything is given back.
+        assert_eq!(s.trim_buffers(), 128);
+        assert_eq!(s.buffer_allocated(), 0);
+        assert_eq!(budget.used(), 0);
+
+        // The socket works as before.
+        assert_eq!(s.send_slice(b"ghi"), Ok(3));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                payload: &b"ghi"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        drop(s);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn test_elastic_trim_leaves_out_of_order_data_alone() {
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::elastic(64, 0, None);
+        // Octets 3..6 arrive before octets 0..3.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 3,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"def"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.rx_buffer.len(), 0);
+        assert_eq!(s.trim_buffers(), 0);
+        assert_eq!(s.trim_buffers(), 0);
+        assert_eq!(s.rx_buffer.allocated(), 64);
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 58,
+                ..RECV_TEMPL
+            })
+        );
+        let mut data = [0; 8];
+        assert_eq!(s.recv_slice(&mut data), Ok(6));
+        assert_eq!(&data[..6], b"abcdef");
+    }
+
+    #[test]
+    fn test_elastic_rx_buffer_refuses_segment_when_budget_is_spent() {
+        // The other sockets have used up the whole budget; this one can only
+        // have its floor of 6 octets, although it advertised 64 earlier.
+        let budget = crate::storage::BufferBudget::new(0);
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::elastic(64, 6, Some(budget.clone()));
+        assert_eq!(s.remote_last_win, 64);
+
+        // 12 octets cannot be stored. Nothing is taken, and the reply says
+        // how much can be.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdefghijkl"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 6,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.rx_buffer.len(), 0);
+        assert!(s.assembler.is_empty());
+
+        // The remote sends what fits.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(budget.used(), 6);
+
+        // Reading makes room again.
+        let mut data = [0; 8];
+        assert_eq!(s.recv_slice(&mut data), Ok(6));
+        assert_eq!(&data[..6], b"abcdef");
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 6,
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_elastic_tx_buffer_takes_what_the_budget_allows() {
+        let budget = crate::storage::BufferBudget::new(0);
+        let mut s = socket_established();
+        s.tx_buffer = SocketBuffer::elastic(64, 6, Some(budget.clone()));
+        assert!(s.can_send());
+        assert_eq!(s.send_slice(b"abcdefghijkl"), Ok(6));
+        assert!(!s.can_send());
+        assert_eq!(s.send_slice(b"ghijkl"), Ok(0));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // Acknowledged data leaves the buffer, and the rest can follow.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.can_send());
+        assert_eq!(s.send_slice(b"ghijkl"), Ok(6));
     }
 }

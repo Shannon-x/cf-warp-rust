@@ -196,6 +196,7 @@ impl WgConfigFile {
             tcp_buffer_size: None,
             reserved: None,
             netstack_shards: None,
+            tcp_buffer_budget: None,
         })
     }
 }

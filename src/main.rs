@@ -10,6 +10,7 @@ mod dns;
 mod egress;
 mod error;
 mod family;
+mod fdlimit;
 mod health;
 mod metrics;
 mod proxy;
@@ -24,7 +25,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::supervisor::Supervisor;
 use crate::tunnel::Tunnel;
-use crate::warp::{AccountManager, IdentityPool};
+use crate::warp::{AccountManager, IdentityPool, TransportTuning};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let cfg = Config::load(Some(&cli.config))?;
+    let mut cfg = Config::load(Some(&cli.config))?;
     telemetry::init(&cfg.logging);
 
     info!(version = env!("CARGO_PKG_VERSION"), config = %cli.config.display(), "warp-rust starting");
@@ -72,6 +73,58 @@ async fn run(cli: Cli) -> Result<()> {
         return Err(crate::error::Error::Config(msg));
     }
 
+    // 每条连接占一个文件描述符。先把软上限提到硬上限；还不够就把并发上限收到
+    // 放得下的数，否则超出的连接会在 accept 时以 EMFILE 失败，比明确拒绝难查得多。
+    let nofile = fdlimit::raise_nofile_limit();
+    if let Some(capacity) = nofile.map(fdlimit::connection_capacity) {
+        if capacity < cfg.limits.max_concurrent_connections {
+            warn!(
+                nofile = nofile.unwrap_or_default(),
+                max_concurrent = cfg.limits.max_concurrent_connections,
+                effective_max_concurrent = capacity.max(1),
+                "文件描述符上限低于并发上限所需，并发上限已按它收紧。\
+                 systemd 请设 LimitNOFILE=65535，Docker 请加 --ulimit nofile=65535:65535"
+            );
+            cfg.limits.max_concurrent_connections = capacity.max(1);
+            cfg.limits.max_pending_dials = cfg
+                .limits
+                .max_pending_dials
+                .min(cfg.limits.max_concurrent_connections);
+        }
+    }
+    if let Some(detail) = cfg.cgroup_memory_warning() {
+        warn!("内存上限来自 cgroup（容器的 --memory 或 systemd 的 MemoryMax），按它计算：{detail}");
+    }
+    // 配置里写死的并发上限不会随机器内存变化。它明显低于自动值时提示一次：
+    // 连接被拒绝时，这通常就是原因。
+    let automatic = Config::automatic_max_concurrent_connections();
+    if cfg.limits.max_concurrent_connections < automatic / 2 {
+        info!(
+            max_concurrent = cfg.limits.max_concurrent_connections,
+            automatic,
+            "配置里的 [limits] max_concurrent_connections 低于按本机内存自动推算的值；\
+             删掉这一行即可使用自动值"
+        );
+    }
+
+    // 全部连接共用的缓冲内存预算，以及按并发上限推算的协议栈分片数。两者对
+    // 之后建立的每一条隧道都一样，所以在这里算好，交给账号管理器随配置下发。
+    let buffer_budget = wireguard_netstack::BufferBudget::new(cfg.buffer_memory_bytes());
+    let tuning = TransportTuning {
+        netstack_shards: cfg.netstack_shards(),
+        buffer_budget: Some(buffer_budget.clone()),
+    };
+    ::metrics::gauge!(metrics::M_BUFFER_MEMORY_LIMIT).set(buffer_budget.limit() as f64);
+    ::metrics::gauge!(metrics::M_MAX_CONCURRENT).set(cfg.limits.max_concurrent_connections as f64);
+    info!(
+        max_concurrent = cfg.limits.max_concurrent_connections,
+        buffer_memory_mb = buffer_budget.limit() / (1024 * 1024),
+        tcp_buffer_kib = cfg.warp.tcp_buffer_size / 1024,
+        netstack_shards = tuning.netstack_shards,
+        nofile = nofile.unwrap_or_default(),
+        "容量：并发上限、连接缓冲的内存预算、协议栈分片数"
+    );
+
     let cancel = CancellationToken::new();
     signals::install(cancel.clone());
 
@@ -81,7 +134,7 @@ async fn run(cli: Cli) -> Result<()> {
     let socks_listener = proxy::bind_listener(cfg.server.bind).await?;
 
     // 1. 加载凭据；若未注册则向 Cloudflare 申请新身份
-    let account = Arc::new(AccountManager::new(cfg.warp.clone()));
+    let account = Arc::new(AccountManager::new(cfg.warp.clone(), tuning));
     let snapshot = account.load_or_register().await?;
 
     // 2. 起 WireGuard 隧道
@@ -125,6 +178,8 @@ async fn run(cli: Cli) -> Result<()> {
     // 5. 启动 SOCKS5 监听（带 DoS 防护 + DNS 解析层）
     let server_cfg = cfg.server.clone();
     let limits = cfg.limits.clone();
+    let relay_buffers =
+        proxy::RelayBufferPool::new(cfg.limits.relay_buffer_size, Some(buffer_budget));
     let socks_cancel = cancel.clone();
     let socks_tunnel = tunnel.clone();
     let socks_health = health_flag.clone();
@@ -141,6 +196,7 @@ async fn run(cli: Cli) -> Result<()> {
                 socks_health,
                 socks_egress,
                 family_selector,
+                relay_buffers,
                 socks_cancel,
             )
             .await,
