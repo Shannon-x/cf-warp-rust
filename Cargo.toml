@@ -1,6 +1,6 @@
 [package]
 name = "warp-rust"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -60,6 +60,11 @@ bytes = "1"
 parking_lot = "0.13"
 rand = "0.10"
 subtle = "2"
+
+[dev-dependencies]
+# 只在测试里多开 `test-util`：用暂停的虚拟时钟测「等多久、谁先连上」这类和时间
+# 有关的行为，既不必真的等，也不会因为机器慢而偶发失败。不影响发布构建。
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [profile.release]
 lto = "thin"

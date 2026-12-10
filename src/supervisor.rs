@@ -15,10 +15,11 @@
 //! 强制切断所有在途连接，并且因为新旧隧道用的是同一把密钥，Cloudflare 把回程
 //! 流量只发给其中一个，两套 netstack 还会互相 RST 对方的连接。
 
-use crate::config::Config;
+use crate::config::{Config, FamilyMode};
 use crate::dns::Resolver;
 use crate::egress::EgressStats;
 use crate::error::{Error, Result};
+use crate::family::FamilySelector;
 use crate::health::{self, ProbeContext};
 use crate::metrics::{
     M_REPUTATION_ROTATION, M_REREGISTER, M_ROTATE, M_TUNNEL_REBUILD, M_TUNNEL_RECONNECT_IN_PLACE,
@@ -220,6 +221,25 @@ struct RotationRound {
     cn_region_rejects: u32,
 }
 
+impl RotationRound {
+    /// 一个候选出口能不能用。`verdict` 是切过去之后实际会用的那一族的判定
+    /// （[`FamilySelector::assess`]），不是两族合在一起的。
+    ///
+    /// `tolerate_cn_region`：被当成中国大陆 IP 的候选是否仍然接受（地区止损处于
+    /// 暂停期时为 `true`）。因地区被丢弃的候选会被记下来，供止损计数。
+    fn consider(&mut self, verdict: &Verdict, tolerate_cn_region: bool) -> bool {
+        match verdict {
+            Verdict::Clean => true,
+            Verdict::ChinaRegion(_) if tolerate_cn_region => true,
+            Verdict::ChinaRegion(_) => {
+                self.cn_region_rejects += 1;
+                false
+            }
+            Verdict::Flagged(_) | Verdict::Inconclusive(_) => false,
+        }
+    }
+}
+
 pub struct Supervisor {
     cfg: Config,
     account: Arc<AccountManager>,
@@ -245,6 +265,8 @@ pub struct Supervisor {
     reprobe: Arc<Notify>,
     rotation: Mutex<RotationGovernor>,
     cn_region: Mutex<RegionGuard>,
+    /// 新连接走 IPv4 出口还是 IPv6 出口。SOCKS5 侧读，信誉监测和换 IP 时写。
+    families: Arc<FamilySelector>,
 }
 
 impl Supervisor {
@@ -258,6 +280,7 @@ impl Supervisor {
         wg_config: WireGuardConfig,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(64);
+        let families = Arc::new(FamilySelector::new(&cfg.egress, cfg.reputation.enabled));
         Arc::new(Self {
             cfg,
             account,
@@ -275,6 +298,7 @@ impl Supervisor {
             reprobe: Arc::new(Notify::new()),
             rotation: Mutex::new(RotationGovernor::default()),
             cn_region: Mutex::new(RegionGuard::default()),
+            families,
         })
     }
 
@@ -285,6 +309,11 @@ impl Supervisor {
     /// 交给 SOCKS5 监听器记录业务拨号成败。
     pub fn egress_stats(&self) -> Arc<EgressStats> {
         self.egress.clone()
+    }
+
+    /// 交给 SOCKS5 监听器决定每条新连接走哪一族出口。
+    pub fn family_selector(&self) -> Arc<FamilySelector> {
+        self.families.clone()
     }
 
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) -> Result<()> {
@@ -311,12 +340,29 @@ impl Supervisor {
                 self.tunnel.clone(),
                 self.resolver.clone(),
                 self.cfg.reputation.clone(),
+                self.families.clone(),
                 self.healthy.clone(),
                 self.events_tx.clone(),
                 cancel.child_token(),
             ));
         } else {
             info!("exit IP reputation monitor disabled");
+            if self.cfg.egress.family == FamilyMode::Auto {
+                info!(
+                    "[egress] family = \"auto\" 要靠信誉监测的结果选地址族；监测已关闭，\
+                     IPv4 和 IPv6 出口都用（等同于 \"dual\"）"
+                );
+            }
+        }
+        if !self.tunnel.has_ipv6() && self.cfg.egress.family == FamilyMode::Ipv6 {
+            if self.cfg.egress.strict_family {
+                warn!(
+                    "[egress] family = \"ipv6\" 且 strict_family = true，但当前隧道没有 \
+                     IPv6 地址：所有连接都会被拒绝"
+                );
+            } else {
+                warn!("[egress] family = \"ipv6\"，但当前隧道没有 IPv6 地址：连接实际走 IPv4");
+            }
         }
 
         // 配置刷新定时器
@@ -714,7 +760,10 @@ impl Supervisor {
         };
         let old_creds = self.creds.lock().await.clone();
         let old_exit = match self.tunnel.probe_dialer() {
-            Ok(dialer) => reputation::exit_info(&dialer, &self.resolver, r.timeout).await,
+            Ok(dialer) => {
+                let in_use = self.families.policy().family();
+                reputation::exit_info(&dialer, &self.resolver, r.timeout, in_use).await
+            }
             Err(_) => reputation::ExitInfo::default(),
         };
 
@@ -760,22 +809,22 @@ impl Supervisor {
                 }
             };
             let dialer = connected.probe_dialer();
-            let verdict = reputation::check(&dialer, &self.resolver, r).await;
-            let new_exit = reputation::exit_info(&dialer, &self.resolver, r.timeout).await;
+            let exit = reputation::check(&dialer, &self.resolver, r).await;
+            // 候选和当前出口用同一把尺子：只看切过去之后实际会用的那一族。IPv4
+            // 被当成中国大陆 IP 而 IPv6 正常的候选，在只用 IPv6 时就是合格的。
+            let assessed = self.families.assess(&exit);
+            let verdict = assessed.verdict;
+            let new_exit =
+                reputation::exit_info(&dialer, &self.resolver, r.timeout, assessed.policy.family())
+                    .await;
 
-            let acceptable = match &verdict {
-                Verdict::Clean => true,
-                Verdict::ChinaRegion(_) => tolerate_cn_region,
-                Verdict::Flagged(_) | Verdict::Inconclusive(_) => false,
-            };
-            if !acceptable {
-                if matches!(verdict, Verdict::ChinaRegion(_)) {
-                    round.cn_region_rejects += 1;
-                }
+            if !round.consider(&verdict, tolerate_cn_region) {
                 info!(
                     attempt,
                     exit = %new_exit,
                     ?verdict,
+                    ipv4 = ?exit.v4,
+                    ipv6 = ?exit.v6,
                     "候选出口 IP 没有通过 Google 检测，丢弃"
                 );
                 connected.managed.shutdown().await;
@@ -792,6 +841,9 @@ impl Supervisor {
             }
             *self.creds.lock().await = candidate.account_file.credentials.clone();
             *self.wg_config.lock().await = connected.config.clone();
+            // 新出口的两族各是什么状态刚刚探过：先按它选好地址族再切隧道，新隧道
+            // 上的第一条连接就走对的那一族，不必等下一轮监测。
+            self.families.adopt(&exit);
             // 旧隧道本身是通的（只是 IP 被标记），而且和新隧道用的是不同的密钥，
             // 两者互不干扰：按正常刷新的窗口 drain，在途连接不会被切断。
             self.tunnel.replace(connected, ReplaceReason::Refresh);
@@ -860,6 +912,7 @@ impl Supervisor {
 mod tests {
     use super::*;
     use crate::config::RecoveryConfig;
+    use crate::family::{Family, FamilyPolicy};
 
     fn recovery() -> RecoveryConfig {
         RecoveryConfig {
@@ -1021,6 +1074,129 @@ mod tests {
         assert!(!observe(&mut guard, switched, false));
         assert!(!observe(&mut guard, failed(4), false));
         assert_eq!(guard.paused(now), None);
+    }
+
+    fn families(family: FamilyMode) -> FamilySelector {
+        FamilySelector::new(
+            &crate::config::EgressConfig {
+                family,
+                strict_family: false,
+            },
+            true,
+        )
+    }
+
+    fn exit(v4: Verdict, v6: Verdict) -> reputation::ExitCheck {
+        reputation::ExitCheck { v4, v6: Some(v6) }
+    }
+
+    fn china() -> Verdict {
+        Verdict::ChinaRegion("HTTP 302 跳转到 www.google.com.hk".into())
+    }
+
+    fn captcha() -> Verdict {
+        Verdict::Flagged("HTTP 302 → /sorry/".into())
+    }
+
+    /// 走一轮换 IP 的候选筛选：返回这一轮的结果，以及被采用的候选（如果有）。
+    fn rotation_round(
+        families: &FamilySelector,
+        candidates: &[reputation::ExitCheck],
+        tolerate_cn_region: bool,
+    ) -> (RotationRound, Option<reputation::ExitCheck>) {
+        let mut round = RotationRound {
+            switched: false,
+            cn_region_rejects: 0,
+        };
+        for candidate in candidates {
+            let verdict = families.assess(candidate).verdict;
+            if round.consider(&verdict, tolerate_cn_region) {
+                round.switched = true;
+                return (round, Some(candidate.clone()));
+            }
+        }
+        (round, None)
+    }
+
+    /// 现场遇到的情形：每个账户的 IPv4 出口都被当成中国大陆 IP，IPv6 出口
+    /// 有的被人机验证拦着、有的正常。v0.5.2 把两族合在一起判，候选全部不合格，
+    /// 三轮之后暂停 12 小时；现在 IPv6 正常的候选就是合格的，IPv6 被拦的候选
+    /// 也不算「地区」原因。
+    #[test]
+    fn china_ipv4_does_not_trip_the_region_guard_while_ipv6_is_usable() {
+        const PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
+        let now = Instant::now();
+        let families = families(FamilyMode::Auto);
+        let mut guard = RegionGuard::default();
+
+        // 当前出口：IPv4 中国大陆，IPv6 首页要人机验证。只用 IPv6，并且是按
+        // 「被拦截」申请换 IP，不是按「地区」。
+        let seen = families.observe(&exit(china(), captcha()));
+        assert_eq!(seen.policy, FamilyPolicy::Only(Family::V6));
+        assert!(matches!(seen.verdict, Verdict::Flagged(_)));
+
+        // 连着几轮，候选的 IPv6 也都被拦：没换成，但不计入地区止损。
+        let blocked = vec![exit(china(), captcha()); 4];
+        for _ in 0..5 {
+            let (round, adopted) = rotation_round(&families, &blocked, false);
+            assert_eq!(adopted, None);
+            assert_eq!(round.cn_region_rejects, 0);
+            assert!(!guard.observe(round, false, now, 3, PAUSE));
+        }
+        assert_eq!(guard.paused(now), None);
+
+        // 出现一个 IPv6 正常的候选：采用它，哪怕它的 IPv4 仍然是中国大陆 IP。
+        let candidates = [exit(china(), captcha()), exit(china(), Verdict::Clean)];
+        let (round, adopted) = rotation_round(&families, &candidates, false);
+        assert!(round.switched);
+        let adopted = adopted.expect("IPv6 正常的候选应当被采用");
+        families.adopt(&adopted);
+        assert_eq!(families.policy(), FamilyPolicy::Only(Family::V6));
+        assert_eq!(families.observe(&adopted).verdict, Verdict::Clean);
+    }
+
+    /// 两族都被当成中国大陆 IP 时，地区止损照旧生效。
+    #[test]
+    fn region_guard_still_applies_when_every_family_is_treated_as_china() {
+        const PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
+        let now = Instant::now();
+        let families = families(FamilyMode::Auto);
+        let mut guard = RegionGuard::default();
+        assert!(matches!(
+            families.observe(&exit(china(), china())).verdict,
+            Verdict::ChinaRegion(_)
+        ));
+
+        let candidates = vec![exit(china(), china()); 4];
+        for round_no in 1..=3 {
+            let (round, adopted) = rotation_round(&families, &candidates, false);
+            assert_eq!(adopted, None);
+            assert_eq!(round.cn_region_rejects, 4);
+            assert_eq!(guard.observe(round, false, now, 3, PAUSE), round_no == 3);
+        }
+        assert_eq!(guard.paused(now), Some(PAUSE));
+
+        // 暂停期内因人机验证换 IP 时放宽标准，这样的候选可以接受。
+        let (round, adopted) = rotation_round(&families, &candidates, true);
+        assert!(round.switched && adopted.is_some());
+    }
+
+    /// 「只用 IPv6」：候选的 IPv4 是什么状态完全不看。`dual` 则保持老行为，任意
+    /// 一族有问题的候选都不要。
+    #[test]
+    fn candidates_are_judged_by_the_configured_family() {
+        let candidates = [exit(china(), Verdict::Clean)];
+
+        let (round, adopted) = rotation_round(&families(FamilyMode::Ipv6), &candidates, false);
+        assert!(round.switched && adopted.is_some());
+
+        let (round, adopted) = rotation_round(&families(FamilyMode::Ipv4), &candidates, false);
+        assert_eq!(adopted, None);
+        assert_eq!(round.cn_region_rejects, 1);
+
+        let (round, adopted) = rotation_round(&families(FamilyMode::Dual), &candidates, false);
+        assert_eq!(adopted, None);
+        assert_eq!(round.cn_region_rejects, 1);
     }
 
     #[test]

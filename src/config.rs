@@ -37,6 +37,8 @@ pub struct Config {
     pub dns: DnsConfig,
     #[serde(default)]
     pub reputation: ReputationConfig,
+    #[serde(default)]
+    pub egress: EgressConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,8 +391,9 @@ pub struct ReputationConfig {
     #[serde(with = "humantime_serde", default = "default_reputation_timeout")]
     pub timeout: Duration,
     /// 探测用的 URL，必须是 `https://`。`{q}` 会被替换成一个随机的常见搜索词。
-    /// 任意一个 URL 在任意一个地址族（IPv4 / IPv6 出口各探一次）上被拦截，
-    /// 都算这个出口被标记。默认探 Google 首页和搜索页。
+    /// 每个 URL 在 IPv4 出口和 IPv6 出口上各探一次，两族分开下结论：一族里任意
+    /// 一个 URL 被拦截，就算这一族被标记。要不要换 IP 只看实际在用的那一族
+    /// （见 `[egress] family`）。默认探 Google 首页和搜索页。
     #[serde(default = "default_reputation_urls")]
     pub urls: Vec<String>,
     /// 探测请求使用的 User-Agent。
@@ -506,6 +509,40 @@ impl Default for ReputationConfig {
             cn_region_pause: default_reputation_cn_region_pause(),
         }
     }
+}
+
+/// 出口地址族：新连接走 WARP 的 IPv4 出口还是 IPv6 出口。
+///
+/// 一个 WARP 账户的 IPv4 出口和 IPv6 出口是两个不同的 IP，Google 对它们的判断
+/// 经常不一样（比如 IPv4 被当成中国大陆 IP，而 IPv6 完全正常）。决策逻辑见
+/// `crate::family`。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EgressConfig {
+    /// 用哪一族，见 [`FamilyMode`]。
+    #[serde(default)]
+    pub family: FamilyMode,
+    /// 选定了某一族之后，遇到这一族到不了的目标（比如只用 IPv6 时访问一个只有
+    /// IPv4 地址的网站）怎么办：`false`（默认）= 这类目标仍然走另一族；`true` =
+    /// 直接拒绝。两族都用的时候这一项不起作用。
+    #[serde(default)]
+    pub strict_family: bool,
+}
+
+/// `[egress] family` 的取值。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FamilyMode {
+    /// 按信誉检测的结果自动选：只用通过检测的那一族；两族一样好（或一样糟）时
+    /// 两族都用。需要 `[reputation] enabled = true`，否则等同于 `dual`。
+    #[default]
+    Auto,
+    /// 两族都用：IPv6 优先，稍慢一点就并行试 IPv4，谁先连上用谁（v0.5.2 及之前
+    /// 的行为）。任意一族有问题都算出口有问题。
+    Dual,
+    /// 只用 IPv6：有 IPv6 地址的目标只走 IPv6，不会因为慢而退回 IPv4。
+    Ipv6,
+    /// 只用 IPv4：有 IPv4 地址的目标只走 IPv4。
+    Ipv4,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1572,6 +1609,45 @@ mod adaptive_concurrency_tests {
                     defaults.cn_region_pause,
                 ),
                 "{path}"
+            );
+            assert_eq!(
+                (cfg.egress.family, cfg.egress.strict_family),
+                (FamilyMode::Auto, false),
+                "{path}：示例里的 [egress] 应与默认值一致"
+            );
+        }
+    }
+
+    /// `[egress]`：不写就是自动；四个取值都认；写错了要报错而不是悄悄当成默认值。
+    #[test]
+    fn egress_family_setting() {
+        let cfg = load_with("", GIB);
+        assert_eq!(cfg.egress.family, FamilyMode::Auto);
+        assert!(!cfg.egress.strict_family);
+
+        for (value, expected) in [
+            ("auto", FamilyMode::Auto),
+            ("dual", FamilyMode::Dual),
+            ("ipv6", FamilyMode::Ipv6),
+            ("ipv4", FamilyMode::Ipv4),
+        ] {
+            let cfg = load_with(&format!("[egress]\nfamily = \"{value}\"\n"), GIB);
+            assert_eq!(cfg.egress.family, expected, "{value}");
+            assert!(!cfg.egress.strict_family);
+            cfg.validate_with(false, false)
+                .unwrap_or_else(|e| panic!("family = {value} 应当通过校验：{e}"));
+        }
+
+        let cfg = load_with("[egress]\nfamily = \"ipv6\"\nstrict_family = true\n", GIB);
+        assert_eq!(cfg.egress.family, FamilyMode::Ipv6);
+        assert!(cfg.egress.strict_family);
+
+        for bad in ["v6", "IPv6", "ipv6_only", "6", ""] {
+            let toml = format!("[egress]\nfamily = \"{bad}\"\n");
+            assert!(
+                Config::from_user_sources(Figment::new().merge(Toml::string(&toml)), Some(GIB))
+                    .is_err(),
+                "family = {bad:?} 应当被拒绝"
             );
         }
     }

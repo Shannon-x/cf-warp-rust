@@ -99,6 +99,21 @@ detect_cn_region = true
 cn_region_give_up_after = 3
 cn_region_pause = "12h"
 
+[egress]
+# v0.5.3：新连接走 WARP 的 IPv4 出口还是 IPv6 出口。这是两个不同的 IP，Google 对
+# 它们的判断经常不一样（比如 IPv4 被当成中国大陆 IP，而 IPv6 完全正常）。
+#   "auto" = 按上面 [reputation] 的检测结果自动选：只用通过检测的那一族；两族
+#            一样好（或一样糟）时两族都用。检测照常两族都做，结果一变就跟着切换
+#   "dual" = 两族都用：IPv6 优先，稍慢一点就并行试 IPv4，谁先连上用谁
+#            （v0.5.2 及之前的行为；任意一族有问题都会触发换 IP）
+#   "ipv6" = 只用 IPv6：有 IPv6 地址的目标只走 IPv6，IPv6 再慢也不退回 IPv4
+#   "ipv4" = 只用 IPv4
+# 选定某一族之后，要不要换 IP 只看这一族；另一族被拦、被当成中国大陆 IP 都不管。
+family = "auto"
+# 选定某一族之后，遇到只有另一族地址的目标（比如只用 IPv6 时访问一个只有 IPv4
+# 地址的网站，这样的网站很多）：false = 这类目标仍走另一族；true = 直接拒绝。
+strict_family = false
+
 [recovery]
 reconnect_after        = 1
 rebuild_config_after   = 3
