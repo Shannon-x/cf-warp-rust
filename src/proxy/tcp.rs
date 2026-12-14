@@ -7,30 +7,32 @@
 //! - relay 双向 idle 超时
 //!
 //! DNS 通过 `Arc<Resolver>` 统一解析，可在 `[dns]` 配置里切到「隧道内解析」。
+//!
+//! v0.7.0 起每个请求先由 [`TunnelPool`] 分到一条隧道，之后的地址族选择、拨号、
+//! 转发都在那一条隧道上；连接建好之后不换隧道。
 
 use crate::config::{AuthConfig, LimitsConfig, ServerConfig};
-use crate::dns::Resolver;
-use crate::egress::EgressStats;
+use crate::dns::{Resolved, Resolver};
 use crate::error::{Error, Result};
-use crate::family::FamilySelector;
+use crate::family::{DialOutcome, DialPlan, Family, FamilySelector};
 use crate::metrics::{
-    M_AUTH_FAIL, M_BYTES_DOWN, M_BYTES_UP, M_CONNS_CLOSED, M_CONNS_OPENED, M_CONNS_REJECTED,
-    M_CONNS_REJECTED_DIAL_PRESSURE, M_CONNS_REJECTED_FAMILY, M_CONNS_REJECTED_LOG_SUPPRESSED,
-    M_CONNS_REJECTED_UNHEALTHY, M_DIAL_ATTEMPT, M_DIAL_FAILURE, M_DIAL_TIMEOUT,
-    M_HANDSHAKE_TIMEOUT, M_IDLE_TIMEOUT, M_UDP_ASSOCIATES_ACTIVE,
+    M_AUTH_FAIL, M_CONNS_REJECTED, M_CONNS_REJECTED_DIAL_PRESSURE, M_CONNS_REJECTED_FAMILY,
+    M_CONNS_REJECTED_LOG_SUPPRESSED, M_CONNS_REJECTED_UNHEALTHY, M_HANDSHAKE_TIMEOUT,
+    M_IDLE_TIMEOUT, M_UDP_ASSOCIATES_ACTIVE,
 };
+use crate::pool::{TunnelPool, TunnelSlot};
 use crate::proxy::relay_buf::{RelayBuffer, RelayBufferPool};
 use crate::proxy::udp;
-use crate::tunnel::{Tunnel, TunnelTcpConnection};
+use crate::tunnel::TunnelTcpConnection;
 use fast_socks5::server::Socks5ServerProtocol;
 use fast_socks5::util::target_addr::TargetAddr;
 use fast_socks5::{ReplyError, Socks5Command};
 use metrics::{counter, gauge};
 use parking_lot::Mutex as ParkingMutex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -136,16 +138,12 @@ impl RejectionLogGate {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     cfg: ServerConfig,
     limits: LimitsConfig,
     resolver: Arc<Resolver>,
-    tunnel: Arc<Tunnel>,
-    healthy: Arc<AtomicBool>,
-    egress: Arc<EgressStats>,
-    families: Arc<FamilySelector>,
+    pool: Arc<TunnelPool>,
     buffers: Arc<RelayBufferPool>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -153,6 +151,7 @@ pub async fn serve(
     // 否则运维无从知道当前到底放行多少并发，也没法判断拒绝是不是上限造成的。
     info!(
         addr = %cfg.bind,
+        tunnels = pool.len(),
         max_concurrent = limits.max_concurrent_connections,
         max_pending_dials = limits.max_pending_dials,
         relay_buffer_kib = limits.relay_buffer_size / 1024,
@@ -220,13 +219,10 @@ pub async fn serve(
                     }
                 };
 
-                let tunnel = tunnel.clone();
+                let pool = pool.clone();
                 let resolver = resolver.clone();
                 let auth = cfg.auth.clone();
                 let limits = limits.clone();
-                let healthy = healthy.clone();
-                let egress = egress.clone();
-                let families = families.clone();
                 let dial_semaphore = dial_semaphore.clone();
                 let buffers = buffers.clone();
                 let parent_cancel = cancel.clone();
@@ -234,8 +230,8 @@ pub async fn serve(
                     // permit 在 task 退出时自动 release
                     let _permit = permit;
                     if let Err(e) = handle(
-                        stream, peer, server_ip, tunnel, resolver, auth, limits, healthy,
-                        egress, families, dial_semaphore, buffers, parent_cancel,
+                        stream, peer, server_ip, pool, resolver, auth, limits,
+                        dial_semaphore, buffers, parent_cancel,
                     )
                     .await
                     {
@@ -252,13 +248,10 @@ async fn handle(
     stream: TcpStream,
     peer: SocketAddr,
     server_ip: IpAddr,
-    tunnel: Arc<Tunnel>,
+    pool: Arc<TunnelPool>,
     resolver: Arc<Resolver>,
     auth: Option<AuthConfig>,
     limits: Arc<LimitsConfig>,
-    healthy: Arc<AtomicBool>,
-    egress: Arc<EgressStats>,
-    families: Arc<FamilySelector>,
     dial_semaphore: Arc<Semaphore>,
     buffers: Arc<RelayBufferPool>,
     parent_cancel: CancellationToken,
@@ -291,21 +284,21 @@ async fn handle(
             // 继续往下走
         }
         Socks5Command::UDPAssociate => {
-            if !healthy.load(Ordering::Acquire) {
+            // 一个 UDP ASSOCIATE 自始至终用同一条隧道。
+            let Some(slot) = pool.pick_for_udp() else {
                 counter!(M_CONNS_REJECTED).increment(1);
                 counter!(M_CONNS_REJECTED_UNHEALTHY).increment(1);
                 proto.reply_error(&ReplyError::GeneralFailure).await?;
                 return Ok(());
-            }
+            };
             // 和 CONNECT 一样：启动后先等第一次地址族选择（有上限）。
-            families.wait_until_settled().await;
+            slot.families.wait_until_settled().await;
             return handle_udp_associate(
                 proto,
                 peer,
                 local_server_ip,
-                tunnel,
+                slot,
                 resolver,
-                families,
                 parent_cancel,
                 limits.idle_timeout,
             )
@@ -318,22 +311,26 @@ async fn handle(
         }
     }
 
-    // 隧道已被 supervisor 判定为不健康时，不再进入 DNS + Happy Eyeballs
-    // 路径。一个失败拨号最多会并行预分配多组 smoltcp RX/TX buffer；浏览器的
-    // 自动重试风暴会因此把外部线路故障放大成内存和 CPU 压力。返回标准 SOCKS5
-    // GeneralFailure 让客户端快速退避，健康探针恢复后新请求自动放行。
-    if !healthy.load(Ordering::Acquire) {
+    // 把这个请求分给一条隧道：健康的隧道里最近新建连接最少的那一条（见
+    // `crate::pool`）。从这里到连上为止，它都算在那条隧道「还没连上的请求」里。
+    //
+    // 没有隧道可用（全部被各自的 supervisor 判为不健康）时，不再进入 DNS +
+    // 拨号路径。一个失败拨号最多会并行预分配多组 smoltcp RX/TX buffer；浏览器
+    // 的自动重试风暴会因此把外部线路故障放大成内存和 CPU 压力。返回标准
+    // SOCKS5 GeneralFailure 让客户端快速退避，有隧道恢复后新请求自动放行。
+    let Some(assigned) = pool.pick() else {
         counter!(M_CONNS_REJECTED).increment(1);
         counter!(M_CONNS_REJECTED_UNHEALTHY).increment(1);
-        debug!(%peer, %target, "tunnel unhealthy; rejecting upstream dial");
+        debug!(%peer, %target, "no healthy tunnel; rejecting upstream dial");
         proto.reply_error(&ReplyError::GeneralFailure).await?;
         return Ok(());
-    }
+    };
+    let slot = assigned.slot().clone();
 
     // `[egress] family = "auto"`：启动后第一次检测出结果之前稍等（有上限），
     // 免得头几秒的连接落到有问题的那一族上。之后这一步立即返回。放在取建连
     // permit 之前，等待期间不占建连名额。
-    families.wait_until_settled().await;
+    slot.families.wait_until_settled().await;
 
     // permit 只覆盖 DNS + 上游建连；进入 relay 后即释放，不压低已建立长连接并发。
     let _dial_permit = match dial_semaphore.try_acquire_owned() {
@@ -357,47 +354,57 @@ async fn handle(
         }
     };
 
-    // v0.2.1：候选列表通过 happy eyeballs 拨号；upstream_addr 是实际胜出的地址
-    let (upstream_addr, upstream) =
-        match happy_eyeballs_dial(tunnel.clone(), candidates, &families, &limits).await {
-            Ok(v) => {
-                // 业务拨号成败是健康判定的第三个信号。没有它，supervisor 对
-                // 「探针全绿但业务全挂」的选择性出口故障是完全失明的。
-                egress.record(true);
-                v
-            }
-            Err(e) => {
-                // TunnelNotReady 是我们自己在重建窗口里主动拒绝的，不代表出口
-                // 有问题；把它算进失败率会让重建期间的正常拒绝反过来触发下一轮
-                // 重建，形成自激循环。FamilyNotAllowed 同理：那是 strict_family
-                // 配置要求的拒绝，一次拨号都没有发出去。
-                let reply = match &e {
-                    Error::TunnelNotReady => {
-                        log_dial_failure(peer, &target, &e);
-                        ReplyError::GeneralFailure
-                    }
-                    Error::FamilyNotAllowed(_) => {
-                        // 只记专门的计数：`conns_rejected_total` 是资源和健康
-                        // 原因的拒绝，用来看过载，不该混进配置要求的拒绝。
-                        counter!(M_CONNS_REJECTED_FAMILY).increment(1);
-                        debug!(%peer, %target, error = %e, "target rejected by strict_family");
-                        ReplyError::NetworkUnreachable
-                    }
-                    _ => {
-                        egress.record(false);
-                        log_dial_failure(peer, &target, &e);
-                        ReplyError::HostUnreachable
-                    }
-                };
-                proto.reply_error(&reply).await?;
-                return Ok(());
-            }
-        };
+    // 在分到的那条隧道上拨号；upstream_addr 是实际连上的地址。
+    let (upstream_addr, upstream) = match dial_upstream(&slot, candidates, &limits).await {
+        Ok(v) => {
+            // 业务拨号成败是健康判定的第三个信号。没有它，supervisor 对
+            // 「探针全绿但业务全挂」的选择性出口故障是完全失明的。记在
+            // 这条隧道自己的账上：别的隧道拨不通不该算到它头上。
+            slot.egress.record(true);
+            slot.note_dial_result(true);
+            v
+        }
+        Err(e) => {
+            // TunnelNotReady 是我们自己在重建窗口里主动拒绝的，不代表出口
+            // 有问题；把它算进失败率会让重建期间的正常拒绝反过来触发下一轮
+            // 重建，形成自激循环。FamilyNotAllowed 同理：那是 strict_family
+            // 配置要求的拒绝，一次拨号都没有发出去。
+            let reply = match &e {
+                Error::TunnelNotReady => {
+                    log_dial_failure(peer, &target, &e);
+                    ReplyError::GeneralFailure
+                }
+                Error::FamilyNotAllowed(_) => {
+                    // 只记专门的计数：`conns_rejected_total` 是资源和健康
+                    // 原因的拒绝，用来看过载，不该混进配置要求的拒绝。
+                    counter!(M_CONNS_REJECTED_FAMILY).increment(1);
+                    debug!(%peer, %target, error = %e, "target rejected by strict_family");
+                    ReplyError::NetworkUnreachable
+                }
+                Error::FamilyLookupFailed(_) => {
+                    // 解析的问题，一次拨号都没有发出去：和解析失败一样处理，
+                    // 不算到出口头上。
+                    warn!(%peer, %target, error = %e, "address resolution failed");
+                    ReplyError::HostUnreachable
+                }
+                _ => {
+                    slot.egress.record(false);
+                    slot.note_dial_result(false);
+                    log_dial_failure(peer, &target, &e);
+                    ReplyError::HostUnreachable
+                }
+            };
+            proto.reply_error(&reply).await?;
+            return Ok(());
+        }
+    };
     drop(_dial_permit);
+    // 连上了：不再算作这条隧道「还没连上的请求」。
+    drop(assigned);
 
     let client = proto.reply_success(upstream_addr).await?;
-    counter!(M_CONNS_OPENED).increment(1);
-    debug!(%peer, %upstream_addr, "socks5 connect established");
+    let connection = slot.connection_opened();
+    debug!(%peer, %upstream_addr, tunnel = slot.index(), "socks5 connect established");
 
     // FIX-3 idle 超时 + 双向 relay
     let (bytes_up, bytes_down) = relay_with_idle_timeout(
@@ -408,9 +415,7 @@ async fn handle(
         limits.relay_close_grace,
     )
     .await?;
-    counter!(M_BYTES_UP).increment(bytes_up);
-    counter!(M_BYTES_DOWN).increment(bytes_down);
-    counter!(M_CONNS_CLOSED).increment(1);
+    connection.closed(bytes_up, bytes_down);
     debug!(%peer, %upstream_addr, bytes_up, bytes_down, "socks5 connection closed");
     Ok(())
 }
@@ -485,8 +490,7 @@ async fn handshake_and_read_command(
     Ok((proto, cmd, target))
 }
 
-/// 处理 SOCKS5 UDP ASSOCIATE。
-#[allow(clippy::too_many_arguments)]
+/// 处理 SOCKS5 UDP ASSOCIATE。`slot`：这个 ASSOCIATE 用的那条隧道。
 async fn handle_udp_associate(
     proto: fast_socks5::server::Socks5ServerProtocol<
         TcpStream,
@@ -494,9 +498,8 @@ async fn handle_udp_associate(
     >,
     peer: SocketAddr,
     server_ip: IpAddr,
-    tunnel: Arc<Tunnel>,
+    slot: Arc<TunnelSlot>,
     resolver: Arc<Resolver>,
-    families: Arc<FamilySelector>,
     parent_cancel: CancellationToken,
     idle_timeout: Duration,
 ) -> Result<()> {
@@ -516,15 +519,14 @@ async fn handle_udp_associate(
     let _active = ActiveUdpAssociate::new();
 
     let mut relay_handle = AbortOnDropHandle::new({
-        let tunnel = tunnel.clone();
         let resolver = resolver.clone();
         let token = relay_token.clone();
         tokio::spawn(async move {
             if let Err(e) = udp::run_relay(
                 relay_bind,
-                tunnel,
+                slot.tunnel.clone(),
                 resolver,
-                families,
+                slot.families.clone(),
                 peer.ip(),
                 idle_timeout,
                 token,
@@ -571,54 +573,68 @@ async fn handle_udp_associate(
 /// v0.2.1：双栈解析，返回候选 SocketAddr 列表（v6 优先在前）。
 /// - IP 类型目标：原样单条
 /// - Domain：并发查 A + AAAA，按 happy-eyeballs 顺序排
-async fn resolve_target(resolver: &Resolver, target: &TargetAddr) -> Result<Vec<SocketAddr>> {
+async fn resolve_target(resolver: &Resolver, target: &TargetAddr) -> Result<Resolved> {
     match target {
-        TargetAddr::Ip(sa) => Ok(vec![*sa]),
-        TargetAddr::Domain(host, port) => resolver.resolve_dual(host, *port).await,
+        TargetAddr::Ip(sa) => Ok(Resolved::known(vec![*sa])),
+        TargetAddr::Domain(host, port) => resolver.resolve(host, *port).await,
     }
 }
 
-/// 有界 Happy Eyeballs：完整尝试 DNS 候选，错峰启动且限制同时在飞数量。
-async fn happy_eyeballs_dial(
-    tunnel: Arc<Tunnel>,
-    candidates: Vec<SocketAddr>,
-    families: &FamilySelector,
+/// 在 `slot` 这条隧道上拨 `candidates`，返回连上的地址和连接。
+async fn dial_upstream(
+    slot: &Arc<TunnelSlot>,
+    candidates: Resolved,
     limits: &LimitsConfig,
 ) -> Result<(SocketAddr, TunnelTcpConnection)> {
-    let candidates = usable_candidates(
+    let plan = dial_plan(
         candidates,
-        tunnel.has_ipv6(),
-        families,
+        slot.tunnel.has_ipv6(),
+        &slot.families,
         limits.max_dial_candidates,
     )?;
-
-    staggered_dial(
-        candidates,
-        limits.happy_eyeballs_delay,
-        limits.connect_timeout,
-        limits.max_parallel_dials,
+    let choice = plan.choice();
+    let tunnel = slot.tunnel.clone();
+    let (result, report) = staggered_dial(
+        plan,
+        DialTiming::from_limits(limits),
+        slot.as_ref(),
         move |addr| {
             let tunnel = tunnel.clone();
             async move { tunnel.dial_tcp(addr).await }
         },
     )
-    .await
+    .await;
+    // 两族之间做了取舍的拨号：把结果记到这条隧道的账上，下一个请求据此决定
+    // 先拨哪一族。
+    if let Some(outcome) = dial_outcome(choice, &result, report) {
+        slot.families.learn(outcome);
+    }
+    result
 }
 
-/// 从 DNS 候选里筛出真正要拨的地址。
+/// 把 DNS 候选排成这次拨号要试的地址（见 [`DialPlan`]）。
 ///
 /// 1. 隧道无 IPv6 出口时丢弃 v6 候选：否则会向 netstack 发起注定
 ///    `Ipv6NotSupported` 的拨号，浪费一次 socket 分配。仅 v6 而隧道无 v6 时直接
 ///    报不可达。
-/// 2. 按出口地址族的选择筛（见 `crate::family`）：选定了某一族时，有这一族地址
-///    的目标只留这一族——后面的错峰竞速里就不会再有另一族的连接发出去。
+/// 2. 按出口地址族的选择分组（见 `crate::family`）：选定了某一族时，有这一族
+///    地址的目标只留这一族；两族都用时，这条隧道上最近拨得通的那一族先拨，
+///    另一族作为后备。
 /// 3. 去重，再截到 `max_candidates`。截断放在最后，名额才不会被筛掉的那一族占走。
-pub(crate) fn usable_candidates(
-    candidates: Vec<SocketAddr>,
+///
+/// 选定了只用某一族、而这一族地址的 DNS 查询没有得到回答时不排计划，报
+/// [`Error::FamilyLookupFailed`]：见 [`FamilySelector::require_answer`]。
+pub(crate) fn dial_plan(
+    resolved: Resolved,
     tunnel_has_ipv6: bool,
     families: &FamilySelector,
     max_candidates: usize,
-) -> Result<Vec<SocketAddr>> {
+) -> Result<DialPlan> {
+    let Resolved {
+        addrs: candidates,
+        v4_unknown,
+        v6_unknown,
+    } = resolved;
     if candidates.is_empty() {
         return Err(Error::other("no upstream candidates"));
     }
@@ -633,104 +649,255 @@ pub(crate) fn usable_candidates(
         }
         v4_only
     };
-    let mut chosen = families.select(reachable)?;
-    let mut seen = HashSet::new();
-    chosen.retain(|addr| seen.insert(*addr));
-    chosen.truncate(max_candidates);
-    Ok(chosen)
+    // 隧道没有 IPv6 出口时，AAAA 问没问到都一样：反正用不上。
+    families.require_answer(&reachable, v4_unknown, v6_unknown && tunnel_has_ipv6)?;
+    let mut plan = families.plan(reachable)?;
+    plan.dedup_and_truncate(max_candidates);
+    Ok(plan)
 }
 
-async fn staggered_dial<C, D, Fut>(
-    candidates: Vec<SocketAddr>,
-    delay: Duration,
-    total_timeout: Duration,
-    max_parallel: usize,
+/// 一次拨号的节拍。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DialTiming {
+    /// 同一组里相邻两个地址之间错开多久（`happy_eyeballs_delay`）。
+    pub stagger: Duration,
+    /// 先拨的那一族过了这么久还没连上，就开始拨另一族
+    /// （`family_fallback_delay`）。
+    pub fallback_after: Duration,
+    /// 整次拨号的时间上限（`connect_timeout`）。
+    pub total: Duration,
+    /// 同时在飞的拨号数上限（`max_parallel_dials`）。
+    pub max_parallel: usize,
+}
+
+impl DialTiming {
+    fn from_limits(limits: &LimitsConfig) -> Self {
+        Self {
+            stagger: limits.happy_eyeballs_delay,
+            fallback_after: limits.family_fallback_delay,
+            total: limits.connect_timeout,
+            max_parallel: limits.max_parallel_dials,
+        }
+    }
+}
+
+/// 拨号过程中发生的事，由隧道记进自己的指标和「最近新建」统计。
+pub(crate) trait DialEvents: Sync {
+    /// 发起了一次拨号。`extra`：这个请求的第二个及以后的地址。
+    fn attempt(&self, extra: bool);
+    /// 一个地址拨号失败。
+    fn failure(&self);
+    /// 整次拨号超时。
+    fn timeout(&self);
+}
+
+impl DialEvents for TunnelSlot {
+    fn attempt(&self, extra: bool) {
+        self.note_dial_attempt(extra);
+    }
+
+    fn failure(&self) {
+        self.note_dial_failure();
+    }
+
+    fn timeout(&self) {
+        self.note_dial_timeout();
+    }
+}
+
+/// 一次拨号里后备那一族（见 [`DialPlan::fallback`]）的经过。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DialReport {
+    /// 后备那一族有没有被拨过。
+    pub fallback_tried: bool,
+    /// 后备那一族有没有拨号明确失败。
+    pub fallback_failed: bool,
+}
+
+/// 由一次拨号的结果得出要记进拨号记忆的内容；这次拨号没有在两族之间做取舍
+/// （`choice` 为 `None`）时没有可记的。
+fn dial_outcome<C>(
+    choice: Option<Family>,
+    result: &Result<(SocketAddr, C)>,
+    report: DialReport,
+) -> Option<DialOutcome> {
+    let first = choice?;
+    let winner = match result {
+        Ok((addr, _)) => Some(Family::of(addr)),
+        // 隧道正在重建时的拒绝说明不了哪一族通不通。
+        Err(Error::TunnelNotReady) => return None,
+        Err(_) => None,
+    };
+    Some(DialOutcome {
+        first,
+        winner,
+        fallback_tried: report.fallback_tried,
+        fallback_failed: report.fallback_failed,
+    })
+}
+
+/// 有界的错峰拨号：把 `plan` 里的地址依次试到有一个连上为止。
+///
+/// - 先拨的那一组（`plan.first`）：第一个地址立刻拨，之后每隔 `stagger` 再拨
+///   一个，同时在飞的不超过 `max_parallel`；在飞的全部失败时不等计时器，立刻
+///   拨下一个。
+/// - 后备组（`plan.fallback`，另一族的地址）：先拨的那一组全部失败，或者过了
+///   `fallback_after` 还没有连上，才开始拨。因为超时才开始的，之后优先拨后备
+///   组剩下的地址——先拨的那一族已经被证明至少是慢的。此时在飞的已经到了
+///   上限的话，取消最晚发出的那一个给后备组腾位置。
+/// - 整次拨号超过 `total` 就放弃。
+///
+/// 同时返回后备组的经过，供调用方更新拨号记忆。
+async fn staggered_dial<C, D, Fut, E>(
+    plan: DialPlan,
+    timing: DialTiming,
+    events: &E,
     dial: D,
-) -> Result<(SocketAddr, C)>
+) -> (Result<(SocketAddr, C)>, DialReport)
 where
     C: Send + 'static,
     D: Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<C>> + Send + 'static,
+    E: DialEvents + ?Sized,
 {
-    let mut pending: VecDeque<_> = candidates.into();
-    if pending.is_empty() {
-        return Err(Error::other("no usable upstream candidates"));
+    let mut report = DialReport::default();
+    // 排队等着拨的地址；`bool` = 是不是后备组的。
+    let mut queue: VecDeque<(SocketAddr, bool)> =
+        plan.first.into_iter().map(|addr| (addr, false)).collect();
+    // 还没放行的后备组。
+    let mut held: VecDeque<SocketAddr> = plan.fallback.into();
+    if queue.is_empty() {
+        queue.extend(held.drain(..).map(|addr| (addr, true)));
+    }
+    if queue.is_empty() {
+        return (Err(Error::other("no usable upstream candidates")), report);
     }
 
-    let max_parallel = max_parallel.max(1);
+    let max_parallel = timing.max_parallel.max(1);
     let mut attempts = JoinSet::new();
-    let first = pending.pop_front().expect("checked non-empty");
-    let first_dial = dial.clone();
-    counter!(M_DIAL_ATTEMPT).increment(1);
-    attempts.spawn(async move { (first, first_dial(first).await) });
-    let mut attempted = 1usize;
+    // 先拨的那一组里发出去的拨号，按发出的先后；腾位置时从最晚的取消起。
+    let mut first_group = Vec::new();
+    let mut attempted = 0usize;
     let mut last_error: Option<Error> = None;
 
-    let deadline = tokio::time::sleep(total_timeout);
-    let launch = tokio::time::sleep(delay);
+    let deadline = tokio::time::sleep(timing.total);
+    let launch = tokio::time::sleep(timing.stagger);
+    let open_fallback = tokio::time::sleep(timing.fallback_after);
     tokio::pin!(deadline);
     tokio::pin!(launch);
+    tokio::pin!(open_fallback);
+
+    // 发出队首那个地址的拨号，并重置错峰计时器。
+    macro_rules! launch_next {
+        () => {
+            if let Some((addr, is_fallback)) = queue.pop_front() {
+                events.attempt(attempted > 0);
+                attempted += 1;
+                let next_dial = dial.clone();
+                let handle =
+                    attempts.spawn(async move { (addr, is_fallback, next_dial(addr).await) });
+                if is_fallback {
+                    report.fallback_tried = true;
+                } else {
+                    first_group.push(handle);
+                }
+                launch
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + timing.stagger);
+            }
+        };
+    }
+    // 放行后备组：排到队伍最前面。
+    macro_rules! release_fallback {
+        () => {
+            for addr in held.drain(..).rev() {
+                queue.push_front((addr, true));
+            }
+        };
+    }
+
+    launch_next!();
 
     loop {
-        if attempts.is_empty() && pending.is_empty() {
-            break;
+        if attempts.is_empty() {
+            if queue.is_empty() {
+                if held.is_empty() {
+                    break;
+                }
+                // 先拨的那一组全部失败了。
+                release_fallback!();
+            }
+            // 在飞的全部失败时，不必白等错峰计时器。
+            launch_next!();
         }
 
         tokio::select! {
             biased;
             joined = attempts.join_next(), if !attempts.is_empty() => {
                 match joined {
-                    Some(Ok((addr, Ok(connection)))) => {
+                    Some(Ok((addr, _, Ok(connection)))) => {
                         attempts.shutdown().await;
-                        return Ok((addr, connection));
+                        return (Ok((addr, connection)), report);
                     }
-                    Some(Ok((addr, Err(e)))) => {
-                        counter!(M_DIAL_FAILURE).increment(1);
+                    Some(Ok((addr, is_fallback, Err(e)))) => {
+                        events.failure();
+                        report.fallback_failed |= is_fallback;
                         debug!(%addr, error = %e, "upstream candidate failed");
                         last_error = Some(e);
                     }
+                    // 给后备组腾位置时我们自己取消的，不算失败。
+                    Some(Err(e)) if e.is_cancelled() => {}
                     Some(Err(e)) => {
                         last_error = Some(Error::other(format!("dial task failed: {e}")));
                     }
                     None => {}
                 }
-
-                // 若当前所有尝试都快速失败，不必白等错峰计时器。
-                if attempts.is_empty() {
-                    if let Some(addr) = pending.pop_front() {
-                        let next_dial = dial.clone();
-                        counter!(M_DIAL_ATTEMPT).increment(1);
-                        attempts.spawn(async move { (addr, next_dial(addr).await) });
-                        attempted += 1;
-                        launch.as_mut().reset(tokio::time::Instant::now() + delay);
+            }
+            _ = &mut open_fallback, if !held.is_empty() => {
+                debug!(
+                    waited = ?timing.fallback_after,
+                    "first address family still not connected; trying the other one as well"
+                );
+                release_fallback!();
+                if attempts.len() >= max_parallel {
+                    if let Some(position) =
+                        first_group.iter().rposition(|handle| !handle.is_finished())
+                    {
+                        first_group.remove(position).abort();
                     }
                 }
+                launch_next!();
             }
-            _ = &mut launch, if !pending.is_empty() && attempts.len() < max_parallel => {
-                let addr = pending.pop_front().expect("select guard checked pending");
-                let next_dial = dial.clone();
-                counter!(M_DIAL_ATTEMPT).increment(1);
-                attempts.spawn(async move { (addr, next_dial(addr).await) });
-                attempted += 1;
-                launch.as_mut().reset(tokio::time::Instant::now() + delay);
+            _ = &mut launch, if !queue.is_empty() && attempts.len() < max_parallel => {
+                launch_next!();
             }
             _ = &mut deadline => {
-                counter!(M_DIAL_TIMEOUT).increment(1);
+                events.timeout();
                 attempts.shutdown().await;
-                return Err(Error::other(format!(
-                    "upstream dial timed out after {:?} ({} candidates started)",
-                    total_timeout, attempted
-                )));
+                return (
+                    Err(Error::other(format!(
+                        "upstream dial timed out after {:?} ({} candidates started)",
+                        timing.total, attempted
+                    ))),
+                    report,
+                );
             }
         }
     }
 
+    // 隧道正在重建时的拒绝要原样交回去：调用方不把它算作出口故障。
+    if matches!(last_error, Some(Error::TunnelNotReady)) {
+        return (Err(Error::TunnelNotReady), report);
+    }
     let detail = last_error
         .map(|e| e.to_string())
         .unwrap_or_else(|| "no dial result".to_owned());
-    Err(Error::other(format!(
-        "all {attempted} upstream candidates failed; last error: {detail}"
-    )))
+    (
+        Err(Error::other(format!(
+            "all {attempted} upstream candidates failed; last error: {detail}"
+        ))),
+        report,
+    )
 }
 
 /// 带 idle 超时的双向 relay。上下行共享一个活动计时器；任一方向成功
@@ -1013,6 +1180,7 @@ mod tests {
             &EgressConfig {
                 family,
                 strict_family,
+                ..EgressConfig::default()
             },
             true,
         )
@@ -1022,32 +1190,91 @@ mod tests {
         list.iter().map(|addr| addr.parse().unwrap()).collect()
     }
 
+    /// 测试里的拨号计划：候选是已知的地址，没有哪一族「没问到」。
+    fn dial_plan(
+        candidates: Vec<SocketAddr>,
+        tunnel_has_ipv6: bool,
+        families: &FamilySelector,
+        max_candidates: usize,
+    ) -> Result<DialPlan> {
+        super::dial_plan(
+            Resolved::known(candidates),
+            tunnel_has_ipv6,
+            families,
+            max_candidates,
+        )
+    }
+
     const V4_A: &str = "192.0.2.1:443";
     const V4_B: &str = "192.0.2.2:443";
     const V4_C: &str = "192.0.2.3:443";
     const V6_A: &str = "[2001:db8::1]:443";
     const V6_B: &str = "[2001:db8::2]:443";
 
+    /// 测试里不关心指标。
+    impl DialEvents for () {
+        fn attempt(&self, _extra: bool) {}
+        fn failure(&self) {}
+        fn timeout(&self) {}
+    }
+
+    /// 记下每次拨号是不是「同一个请求多拨的地址」，以及失败和超时的次数。
+    #[derive(Default)]
+    struct RecordedEvents {
+        attempts: std::sync::Mutex<Vec<bool>>,
+        failures: AtomicUsize,
+        timeouts: AtomicUsize,
+    }
+
+    impl DialEvents for RecordedEvents {
+        fn attempt(&self, extra: bool) {
+            self.attempts.lock().unwrap().push(extra);
+        }
+        fn failure(&self) {
+            self.failures.fetch_add(1, AOrdering::SeqCst);
+        }
+        fn timeout(&self) {
+            self.timeouts.fetch_add(1, AOrdering::SeqCst);
+        }
+    }
+
+    /// 默认的节拍：同族错开 200ms，另一族等 2 秒，整次 8 秒，最多 2 个在飞。
+    fn timing() -> DialTiming {
+        DialTiming {
+            stagger: Duration::from_millis(200),
+            fallback_after: Duration::from_secs(2),
+            total: Duration::from_secs(8),
+            max_parallel: 2,
+        }
+    }
+
     #[test]
-    fn candidates_keep_their_order_when_both_families_are_used() {
+    fn both_families_are_split_into_first_and_fallback() {
         let dual = families(FamilyMode::Dual, false);
         let candidates = addrs(&[V6_A, V4_A, V6_B, V4_B]);
+        let plan = dial_plan(candidates.clone(), true, &dual, 8).unwrap();
+        assert_eq!(plan.first, addrs(&[V6_A, V6_B]), "先拨 IPv6");
+        assert_eq!(plan.fallback, addrs(&[V4_A, V4_B]), "IPv4 作为后备");
+        assert_eq!(plan.choice(), Some(Family::V6));
+
+        let plan = dial_plan(addrs(&[V6_A, V4_A, V6_A, V4_A]), true, &dual, 8).unwrap();
         assert_eq!(
-            usable_candidates(candidates.clone(), true, &dual, 8).unwrap(),
-            candidates
-        );
-        assert_eq!(
-            usable_candidates(addrs(&[V6_A, V4_A, V6_A, V4_A]), true, &dual, 8).unwrap(),
+            plan.into_ordered(),
             addrs(&[V6_A, V4_A]),
             "重复的地址只拨一次"
         );
+
+        let plan = dial_plan(candidates, false, &dual, 8).unwrap();
         assert_eq!(
-            usable_candidates(candidates, false, &dual, 8).unwrap(),
+            plan.first,
             addrs(&[V4_A, V4_B]),
             "隧道没有 IPv6 地址时不拨 IPv6"
         );
-        assert!(usable_candidates(addrs(&[V6_A]), false, &dual, 8).is_err());
-        assert!(usable_candidates(Vec::new(), true, &dual, 8).is_err());
+        assert!(plan.fallback.is_empty());
+        assert_eq!(plan.choice(), None, "只剩一族，没有取舍可做");
+
+        assert!(dial_plan(addrs(&[V6_A]), false, &dual, 8).is_err());
+        assert!(dial_plan(Vec::new(), true, &dual, 8).is_err());
     }
 
     /// 截断必须在按地址族筛选之后：否则名额先被另一族占掉，筛完只剩一个候选。
@@ -1055,73 +1282,237 @@ mod tests {
     fn candidate_limit_applies_after_the_family_choice() {
         let ipv6 = families(FamilyMode::Ipv6, false);
         assert_eq!(
-            usable_candidates(addrs(&[V6_A, V4_A, V4_B, V4_C, V6_B]), true, &ipv6, 2).unwrap(),
-            addrs(&[V6_A, V6_B])
+            dial_plan(addrs(&[V6_A, V4_A, V4_B, V4_C, V6_B]), true, &ipv6, 2).unwrap(),
+            DialPlan::single(addrs(&[V6_A, V6_B]))
         );
+    }
+
+    /// 两族都用时，截断要给后备那一族留一个名额：先拨的那一族地址再多，也不能
+    /// 让另一族一个都试不到。
+    #[test]
+    fn candidate_limit_keeps_one_address_of_the_other_family() {
+        let dual = families(FamilyMode::Dual, false);
+        let plan = dial_plan(addrs(&[V6_A, V6_B, V4_A, V4_B]), true, &dual, 2).unwrap();
+        assert_eq!(plan.first, addrs(&[V6_A]));
+        assert_eq!(plan.fallback, addrs(&[V4_A]));
     }
 
     #[test]
     fn ipv6_mode_on_a_tunnel_without_ipv6() {
         let lenient = families(FamilyMode::Ipv6, false);
         assert_eq!(
-            usable_candidates(addrs(&[V6_A, V4_A]), false, &lenient, 8).unwrap(),
-            addrs(&[V4_A]),
+            dial_plan(addrs(&[V6_A, V4_A]), false, &lenient, 8).unwrap(),
+            DialPlan::single(addrs(&[V4_A])),
             "没有 IPv6 出口时退到 IPv4，而不是全部拒绝"
         );
         let strict = families(FamilyMode::Ipv6, true);
         assert!(matches!(
-            usable_candidates(addrs(&[V6_A, V4_A]), false, &strict, 8),
+            dial_plan(addrs(&[V6_A, V4_A]), false, &strict, 8),
             Err(Error::FamilyNotAllowed("IPv6"))
         ));
     }
 
-    /// 记录每个被拨的地址；IPv6 地址要 `v6_takes` 才连上，IPv4 地址立刻连上。
-    async fn dial_with_slow_ipv6(
-        selector: &FamilySelector,
-        v6_takes: Duration,
-    ) -> (SocketAddr, Vec<SocketAddr>) {
-        let candidates = usable_candidates(addrs(&[V6_A, V4_A]), true, selector, 8).unwrap();
-        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let dialed_by_closure = dialed.clone();
-        let (winner, ()) = staggered_dial(
-            candidates,
-            Duration::from_millis(250),
-            Duration::from_secs(8),
-            2,
-            move |addr| {
-                let dialed = dialed_by_closure.clone();
-                async move {
-                    dialed.lock().unwrap().push(addr);
-                    if addr.is_ipv6() {
-                        tokio::time::sleep(v6_takes).await;
-                    }
-                    Ok(())
-                }
-            },
-        )
-        .await
-        .expect("one candidate connects");
-        let dialed = dialed.lock().unwrap().clone();
-        (winner, dialed)
+    /// 只用 IPv6 的机器上，AAAA 查询超时（只拿到了 A 记录）：不能把这个请求发到
+    /// IPv4 出口上去。隧道本身没有 IPv6 出口时无所谓，照旧走 IPv4。
+    #[test]
+    fn an_unanswered_aaaa_lookup_does_not_send_the_request_to_ipv4() {
+        let ipv6 = families(FamilyMode::Ipv6, false);
+        let only_a_answered = || Resolved {
+            addrs: addrs(&[V4_A]),
+            v4_unknown: false,
+            v6_unknown: true,
+        };
+        assert!(matches!(
+            super::dial_plan(only_a_answered(), true, &ipv6, 8),
+            Err(Error::FamilyLookupFailed("IPv6"))
+        ));
+        assert_eq!(
+            super::dial_plan(only_a_answered(), false, &ipv6, 8).unwrap(),
+            DialPlan::single(addrs(&[V4_A]))
+        );
+        // 两族都用时照常拨问到的那一族。
+        let dual = families(FamilyMode::Dual, false);
+        assert_eq!(
+            super::dial_plan(only_a_answered(), true, &dual, 8).unwrap(),
+            DialPlan::single(addrs(&[V4_A]))
+        );
     }
 
-    /// v0.5.2 的问题：IPv6 比错峰间隔慢一点，IPv4 就并行发出并抢先连上，连接
-    /// 落到 IPv4 出口。`dual` 模式下这仍然是预期行为。
+    /// 一次拨号的经过：连上的地址、每个地址是什么时候被拨的、后备组的经过。
+    struct Dialed {
+        winner: Option<SocketAddr>,
+        log: Vec<(SocketAddr, Duration)>,
+        report: DialReport,
+        took: Duration,
+    }
+
+    impl Dialed {
+        fn addrs(&self) -> Vec<SocketAddr> {
+            self.log.iter().map(|(addr, _)| *addr).collect()
+        }
+
+        fn dialed_at(&self, addr: &str) -> Duration {
+            let addr: SocketAddr = addr.parse().unwrap();
+            self.log
+                .iter()
+                .find(|(dialed, _)| *dialed == addr)
+                .map(|(_, at)| *at)
+                .unwrap_or_else(|| panic!("{addr} was never dialed"))
+        }
+    }
+
+    /// IPv6 地址的表现。
+    #[derive(Clone, Copy)]
+    enum V6 {
+        /// 过这么久连上。
+        ConnectsAfter(Duration),
+        /// 过这么久失败。
+        FailsAfter(Duration),
+    }
+
+    /// 按 `selector` 的选择拨 `targets`；IPv4 地址立刻连上，IPv6 地址按 `v6`。
+    async fn dial_with(
+        selector: &FamilySelector,
+        targets: &[&str],
+        timing: DialTiming,
+        v6: V6,
+    ) -> Dialed {
+        let plan = dial_plan(addrs(targets), true, selector, 8).unwrap();
+        let started = tokio::time::Instant::now();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_by_closure = log.clone();
+        let (result, report) = staggered_dial(plan, timing, &(), move |addr| {
+            let log = log_by_closure.clone();
+            async move {
+                log.lock().unwrap().push((addr, started.elapsed()));
+                if addr.is_ipv4() {
+                    return Ok(());
+                }
+                match v6 {
+                    V6::ConnectsAfter(delay) => {
+                        tokio::time::sleep(delay).await;
+                        Ok(())
+                    }
+                    V6::FailsAfter(delay) => {
+                        tokio::time::sleep(delay).await;
+                        Err(Error::other("synthetic IPv6 failure"))
+                    }
+                }
+            }
+        })
+        .await;
+        let log = log.lock().unwrap().clone();
+        Dialed {
+            winner: result.ok().map(|(addr, ())| addr),
+            log,
+            report,
+            took: started.elapsed(),
+        }
+    }
+
+    /// v0.6.0 及之前：IPv6 比错峰间隔（200ms）慢一点，IPv4 就并行发出，一个请求
+    /// 在隧道里开出两条新连接。现在 IPv6 有 `family_fallback_delay` 的时间，
+    /// 这期间 IPv4 一次都不拨。
     #[tokio::test(start_paused = true)]
-    async fn slow_ipv6_falls_back_to_ipv4_when_both_families_are_used() {
+    async fn slow_ipv6_no_longer_triggers_a_parallel_ipv4_dial() {
         let dual = families(FamilyMode::Dual, false);
-        let (winner, dialed) = dial_with_slow_ipv6(&dual, Duration::from_secs(1)).await;
-        assert!(winner.is_ipv4());
-        assert_eq!(dialed, addrs(&[V6_A, V4_A]));
+        let dialed = dial_with(
+            &dual,
+            &[V6_A, V4_A],
+            timing(),
+            V6::ConnectsAfter(Duration::from_secs(1)),
+        )
+        .await;
+        assert!(dialed.winner.unwrap().is_ipv6());
+        assert_eq!(dialed.addrs(), addrs(&[V6_A]));
+        assert_eq!(dialed.report, DialReport::default());
+    }
+
+    /// IPv6 迟迟连不上：过了 `family_fallback_delay` 才拨 IPv4。
+    #[tokio::test(start_paused = true)]
+    async fn ipv4_is_tried_once_ipv6_has_taken_too_long() {
+        let dual = families(FamilyMode::Dual, false);
+        let dialed = dial_with(
+            &dual,
+            &[V6_A, V4_A],
+            timing(),
+            V6::ConnectsAfter(Duration::from_secs(30)),
+        )
+        .await;
+        assert!(dialed.winner.unwrap().is_ipv4());
+        assert_eq!(dialed.addrs(), addrs(&[V6_A, V4_A]));
+        assert_eq!(dialed.dialed_at(V4_A), Duration::from_secs(2));
+        assert!(dialed.report.fallback_tried);
+        assert!(!dialed.report.fallback_failed);
+    }
+
+    /// IPv6 明确失败（比如被拒绝）：马上拨 IPv4，不等 `family_fallback_delay`。
+    #[tokio::test(start_paused = true)]
+    async fn ipv4_is_tried_at_once_when_ipv6_fails() {
+        let dual = families(FamilyMode::Dual, false);
+        let dialed = dial_with(
+            &dual,
+            &[V6_A, V4_A],
+            timing(),
+            V6::FailsAfter(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(dialed.winner.unwrap().is_ipv4());
+        assert_eq!(dialed.dialed_at(V4_A), Duration::from_millis(50));
+        assert_eq!(dialed.took, Duration::from_millis(50));
+    }
+
+    /// 目标有两个 IPv6 地址：同一族的第二个地址仍然只错开 200ms；另一族要等
+    /// 2 秒，届时在飞的已到上限，取消最晚发出的那个 IPv6 给 IPv4 腾位置。
+    #[tokio::test(start_paused = true)]
+    async fn fallback_makes_room_within_the_parallel_limit() {
+        let dual = families(FamilyMode::Dual, false);
+        let dialed = dial_with(
+            &dual,
+            &[V6_A, V6_B, V4_A],
+            timing(),
+            V6::ConnectsAfter(Duration::from_secs(30)),
+        )
+        .await;
+        assert_eq!(dialed.addrs(), addrs(&[V6_A, V6_B, V4_A]));
+        assert_eq!(dialed.dialed_at(V6_B), Duration::from_millis(200));
+        assert_eq!(dialed.dialed_at(V4_A), Duration::from_secs(2));
+        assert!(dialed.winner.unwrap().is_ipv4());
+    }
+
+    /// `family_fallback_delay` 设成和 `happy_eyeballs_delay` 一样，就是 v0.6.0
+    /// 的行为：IPv4 在 200ms 后并行发出并抢先连上。
+    #[tokio::test(start_paused = true)]
+    async fn a_short_fallback_delay_restores_the_old_racing() {
+        let dual = families(FamilyMode::Dual, false);
+        let racing = DialTiming {
+            fallback_after: Duration::from_millis(200),
+            ..timing()
+        };
+        let dialed = dial_with(
+            &dual,
+            &[V6_A, V4_A],
+            racing,
+            V6::ConnectsAfter(Duration::from_secs(1)),
+        )
+        .await;
+        assert!(dialed.winner.unwrap().is_ipv4());
+        assert_eq!(dialed.dialed_at(V4_A), Duration::from_millis(200));
     }
 
     /// 「只用 IPv6」：IPv6 再慢也等它，IPv4 一次都不会被拨。
     #[tokio::test(start_paused = true)]
     async fn slow_ipv6_never_falls_back_to_ipv4_in_ipv6_mode() {
         let ipv6 = families(FamilyMode::Ipv6, false);
-        let (winner, dialed) = dial_with_slow_ipv6(&ipv6, Duration::from_secs(3)).await;
-        assert!(winner.is_ipv6());
-        assert_eq!(dialed, addrs(&[V6_A]));
+        let dialed = dial_with(
+            &ipv6,
+            &[V6_A, V4_A],
+            timing(),
+            V6::ConnectsAfter(Duration::from_secs(3)),
+        )
+        .await;
+        assert!(dialed.winner.unwrap().is_ipv6());
+        assert_eq!(dialed.addrs(), addrs(&[V6_A]));
     }
 
     /// `auto`：检测到 IPv4 出口有问题之后，效果和「只用 IPv6」一样。
@@ -1130,16 +1521,83 @@ mod tests {
         use crate::reputation::{ExitCheck, Verdict};
 
         let auto = families(FamilyMode::Auto, false);
-        let (winner, _) = dial_with_slow_ipv6(&auto, Duration::from_secs(1)).await;
-        assert!(winner.is_ipv4(), "还没有检测结果时两族都用");
+        let slow = V6::ConnectsAfter(Duration::from_secs(3));
+        let dialed = dial_with(&auto, &[V6_A, V4_A], timing(), slow).await;
+        assert!(
+            dialed.winner.unwrap().is_ipv4(),
+            "还没有检测结果时两族都用：IPv6 太慢就退到 IPv4"
+        );
 
         auto.observe(&ExitCheck {
             v4: Verdict::ChinaRegion("HTTP 302 跳转到 www.google.com.hk".into()),
             v6: Some(Verdict::Clean),
         });
-        let (winner, dialed) = dial_with_slow_ipv6(&auto, Duration::from_secs(3)).await;
-        assert!(winner.is_ipv6());
-        assert_eq!(dialed, addrs(&[V6_A]));
+        let dialed = dial_with(&auto, &[V6_A, V4_A], timing(), slow).await;
+        assert!(dialed.winner.unwrap().is_ipv6());
+        assert_eq!(dialed.addrs(), addrs(&[V6_A]));
+    }
+
+    /// 一条隧道上 IPv6 一直拨不通：头几个请求各多等一轮，之后这条隧道改为先拨
+    /// IPv4，IPv6 不再被拨。
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_learns_to_dial_the_family_that_works() {
+        let dual = families(FamilyMode::Dual, false);
+        let broken = V6::FailsAfter(Duration::from_millis(50));
+        let mut rounds = 0;
+        while dual.first_choice() == Family::V6 {
+            rounds += 1;
+            assert!(rounds <= 32, "先拨的那一族一直没有换过来");
+            let plan = dial_plan(addrs(&[V6_A, V4_A]), true, &dual, 8).unwrap();
+            let choice = plan.choice();
+            let (result, report) = staggered_dial(plan, timing(), &(), move |addr| async move {
+                if addr.is_ipv4() {
+                    Ok(())
+                } else {
+                    Err(Error::other("synthetic IPv6 failure"))
+                }
+            })
+            .await;
+            dual.learn(dial_outcome(choice, &result, report).expect("a choice was made"));
+        }
+        assert_eq!(rounds, 8, "攒够 8 次结果就换");
+
+        let dialed = dial_with(&dual, &[V6_A, V4_A], timing(), broken).await;
+        assert_eq!(dialed.addrs(), addrs(&[V4_A]), "之后只拨 IPv4");
+        assert_eq!(dialed.took, Duration::ZERO);
+    }
+
+    #[test]
+    fn dial_outcome_reports_what_the_memory_needs() {
+        let v6: SocketAddr = V6_A.parse().unwrap();
+        let v4: SocketAddr = V4_A.parse().unwrap();
+        let tried = DialReport {
+            fallback_tried: true,
+            fallback_failed: false,
+        };
+        // 没有在两族之间做取舍：没有可记的。
+        assert_eq!(dial_outcome(None, &Ok((v6, ())), tried), None);
+        assert_eq!(
+            dial_outcome(Some(Family::V6), &Ok((v4, ())), tried),
+            Some(DialOutcome {
+                first: Family::V6,
+                winner: Some(Family::V4),
+                fallback_tried: true,
+                fallback_failed: false,
+            })
+        );
+        let failed: Result<(SocketAddr, ())> = Err(Error::other("all candidates failed"));
+        assert_eq!(
+            dial_outcome(Some(Family::V6), &failed, DialReport::default()),
+            Some(DialOutcome {
+                first: Family::V6,
+                winner: None,
+                fallback_tried: false,
+                fallback_failed: false,
+            })
+        );
+        // 隧道正在重建：说明不了哪一族通不通。
+        let rebuilding: Result<(SocketAddr, ())> = Err(Error::TunnelNotReady);
+        assert_eq!(dial_outcome(Some(Family::V6), &rebuilding, tried), None);
     }
 
     #[tokio::test]
@@ -1150,12 +1608,14 @@ mod tests {
             .collect();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_for_dial = seen.clone();
-        let (addr, value) = staggered_dial(
-            candidates,
-            Duration::from_millis(10),
-            Duration::from_secs(1),
-            2,
-            move |addr| {
+        let events = RecordedEvents::default();
+        let quick = DialTiming {
+            stagger: Duration::from_millis(10),
+            total: Duration::from_secs(1),
+            ..timing()
+        };
+        let (result, _) =
+            staggered_dial(DialPlan::single(candidates), quick, &events, move |addr| {
                 let seen = seen_for_dial.clone();
                 async move {
                     seen.lock().unwrap().push(addr);
@@ -1165,14 +1625,51 @@ mod tests {
                         Err(Error::other("synthetic failure"))
                     }
                 }
-            },
-        )
-        .await
-        .expect("third candidate should win");
+            })
+            .await;
+        let (addr, value) = result.expect("third candidate should win");
 
         assert_eq!(addr.port(), 3);
         assert_eq!(value, "connected");
         assert_eq!(seen.lock().unwrap().len(), 3);
+        // 第一个地址之后的每一次拨号，都是同一个请求在隧道里多开的连接。
+        assert_eq!(*events.attempts.lock().unwrap(), vec![false, true, true]);
+        assert_eq!(events.failures.load(AOrdering::SeqCst), 2);
+        assert_eq!(events.timeouts.load(AOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staggered_dial_gives_up_at_the_total_timeout() {
+        let events = RecordedEvents::default();
+        let plan = DialPlan {
+            first: addrs(&[V6_A]),
+            fallback: addrs(&[V4_A]),
+        };
+        let started = tokio::time::Instant::now();
+        let (result, report) = staggered_dial(plan, timing(), &events, |_addr| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert!(report.fallback_tried);
+        assert!(!report.fallback_failed, "超时不是明确的失败");
+        assert_eq!(events.timeouts.load(AOrdering::SeqCst), 1);
+        assert_eq!(events.failures.load(AOrdering::SeqCst), 0);
+    }
+
+    /// 隧道正在重建时的拒绝原样交回，调用方才不会把它算成出口故障。
+    #[tokio::test]
+    async fn staggered_dial_passes_tunnel_not_ready_through() {
+        let (result, _) = staggered_dial(
+            DialPlan::single(addrs(&[V4_A, V4_B])),
+            timing(),
+            &(),
+            |_addr| async { Err::<(), _>(Error::TunnelNotReady) },
+        )
+        .await;
+        assert!(matches!(result, Err(Error::TunnelNotReady)));
     }
 
     #[tokio::test]
@@ -1190,30 +1687,64 @@ mod tests {
             .collect();
         let active = Arc::new(AtomicUsize::new(0));
         let active_for_dial = active.clone();
-        let (addr, ()) = staggered_dial(
-            candidates,
-            Duration::from_millis(10),
-            Duration::from_secs(1),
-            2,
-            move |addr| {
-                let active = active_for_dial.clone();
-                async move {
-                    active.fetch_add(1, AOrdering::SeqCst);
-                    let _guard = ActiveGuard(active);
-                    if addr.port() == 1 {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        Err(Error::other("should have been aborted"))
-                    } else {
-                        Ok(())
-                    }
+        let quick = DialTiming {
+            stagger: Duration::from_millis(10),
+            total: Duration::from_secs(1),
+            ..timing()
+        };
+        let (result, _) = staggered_dial(DialPlan::single(candidates), quick, &(), move |addr| {
+            let active = active_for_dial.clone();
+            async move {
+                active.fetch_add(1, AOrdering::SeqCst);
+                let _guard = ActiveGuard(active);
+                if addr.port() == 1 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Err(Error::other("should have been aborted"))
+                } else {
+                    Ok(())
                 }
-            },
-        )
-        .await
-        .expect("second candidate should win");
+            }
+        })
+        .await;
+        let (addr, ()) = result.expect("second candidate should win");
 
         assert_eq!(addr.port(), 2);
         assert_eq!(active.load(AOrdering::SeqCst), 0, "loser must be reaped");
+    }
+
+    /// 给后备组腾位置时，同时在飞的拨号不超过上限，被取消的那一个确实被回收。
+    #[tokio::test(start_paused = true)]
+    async fn making_room_for_the_fallback_never_exceeds_the_parallel_limit() {
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AOrdering::SeqCst);
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (active_for_dial, peak_for_dial) = (active.clone(), peak.clone());
+        let plan = DialPlan {
+            first: addrs(&[V6_A, V6_B]),
+            fallback: addrs(&[V4_A, V4_B]),
+        };
+        let (result, report) = staggered_dial(plan, timing(), &(), move |_addr| {
+            let (active, peak) = (active_for_dial.clone(), peak_for_dial.clone());
+            async move {
+                let now = active.fetch_add(1, AOrdering::SeqCst) + 1;
+                peak.fetch_max(now, AOrdering::SeqCst);
+                let _guard = ActiveGuard(active);
+                // 哪个地址都连不上。
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(report.fallback_tried);
+        assert_eq!(peak.load(AOrdering::SeqCst), 2);
+        assert_eq!(active.load(AOrdering::SeqCst), 0, "全部回收");
     }
 
     /// 一侧 EOF（立刻退出），另一侧合作（监听 notify 后退出）→ 应在 grace 内退出，

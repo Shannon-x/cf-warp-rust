@@ -60,6 +60,19 @@ reserved_bytes = true
 # 用户态网络栈分片数。每个分片有独立的锁和轮询任务。0 = 自动：v0.6.0 起按并发
 # 上限推算（约每 256 条连接一个分片，不少于按 CPU 核数算出的值，上限 256）。
 netstack_shards = 0
+# v0.7.0：同时使用几条 WARP 隧道（1..=16）。每条隧道是一个独立的免费 WARP 账户、
+# 一条独立的 WireGuard 会话，Cloudflare 那边也各算各的。一条隧道上每秒新建的
+# 连接太多时超时会变多，分到几条隧道上之后每条承担的就少了。
+# 1 = 和以前完全一样。现有账户（data_dir/account.json）就是第 0 条隧道，不会被
+# 替换；新增的隧道在 data_dir/t1、t2…… 下各自注册，一个一个来。改回 1 就只用
+# 原来那个账户（t1、t2 的目录留着，下次调大时接着用）。
+tunnels = 1
+# 新连接分给哪条隧道（已经建立的连接不会被挪动）：
+#   "least_new_conns" = 健康的隧道里，最近 1 秒新建连接最少的那条
+#   "round_robin"     = 健康的隧道轮流
+tunnel_select = "least_new_conns"
+# 新增的隧道注册账户时，两次注册至少隔这么久（注册接口按来源 IP 限流）
+tunnel_register_spacing = "30s"
 
 [health]
 interval = "30s"
@@ -71,6 +84,14 @@ confirm_delay = "3s"
 # v0.5.0：业务拨号失败率过高时先拨这些站点做对照；过半可达说明出口正常，
 # 只是客户端在拨不通的目标，不重建隧道。留空 = 不做对照
 canary_hosts = ["www.cloudflare.com:443", "www.apple.com:443", "www.microsoft.com:443"]
+# v0.7.0：探测、判定和恢复都是每条隧道各做各的。一条隧道连续几轮探测失败才停止
+# 给它分新连接（v0.6.0 及之前是 1：一轮失败就拒绝所有新连接约 7 秒）。恢复动作
+# 不等这个数，第一轮失败照样立刻重连，而且只重连出问题的那一条。
+unhealthy_after = 2
+# 什么时候直接拒绝新连接：
+#   "all_unhealthy" = 所有隧道都不健康时才拒绝；还有一条健康的就分给它
+#   "never"         = 不因为健康状态拒绝，都不健康时仍然挑一条去试
+reject_when = "all_unhealthy"
 
 [reputation]
 # v0.5.0：出口 IP 被 Google 判为「异常流量」（要求人机验证）时自动换 IP。
@@ -104,8 +125,8 @@ cn_region_pause = "12h"
 # 它们的判断经常不一样（比如 IPv4 被当成中国大陆 IP，而 IPv6 完全正常）。
 #   "auto" = 按上面 [reputation] 的检测结果自动选：只用通过检测的那一族；两族
 #            一样好（或一样糟）时两族都用。检测照常两族都做，结果一变就跟着切换
-#   "dual" = 两族都用：IPv6 优先，稍慢一点就并行试 IPv4，谁先连上用谁
-#            （v0.5.2 及之前的行为；任意一族有问题都会触发换 IP）
+#   "dual" = 两族都用：先拨这条隧道最近连得成的那一族，不行再换另一族
+#            （见 [limits] family_fallback_delay；任意一族有问题都会触发换 IP）
 #   "ipv6" = 只用 IPv6：有 IPv6 地址的目标只走 IPv6，IPv6 再慢也不退回 IPv4
 #   "ipv4" = 只用 IPv4
 # 选定某一族之后，要不要换 IP 只看这一族；另一族被拦、被当成中国大陆 IP 都不管。
@@ -113,6 +134,10 @@ family = "auto"
 # 选定某一族之后，遇到只有另一族地址的目标（比如只用 IPv6 时访问一个只有 IPv4
 # 地址的网站，这样的网站很多）：false = 这类目标仍走另一族；true = 直接拒绝。
 strict_family = false
+# v0.7.0：每条隧道单独指定 family，按隧道序号对应；没写到的隧道用上面的 family。
+# 可以写 "auto" / "dual" / "ipv6"（"v6"）/ "ipv4"（"v4"）。例：三条隧道，前两条
+# 自动，第三条只用 IPv4：
+# family_per_tunnel = ["auto", "auto", "v4"]
 
 [recovery]
 reconnect_after        = 1
@@ -145,6 +170,9 @@ max_pending_dials = 512
 handshake_timeout = "10s"
 connect_timeout = "8s"
 happy_eyeballs_delay = "200ms"
+# v0.7.0：两族都可用时不再每个请求两族各拨一次。每条隧道记着最近哪一族
+# 连得成，先只拨那一族；它失败了、或者过了这么久还没连上，才去拨另一族。
+family_fallback_delay = "2s"
 max_dial_candidates = 8
 max_parallel_dials = 2
 idle_timeout = "300s"
@@ -153,9 +181,19 @@ auth_fail_sleep = "1s"
 relay_close_grace = "500ms"
 
 [dns]
+# "system" = 先问容器里的 DNS，问不到时改经隧道问 servers（见 fallback）；
+# "tunnel" = 只经隧道问 servers。
 mode = "system"
 servers = ["1.1.1.1:53", "1.0.0.1:53"]
 timeout = "3s"
 cache_ttl = "60s"
 negative_ttl = "5s"
+# v0.7.0：mode = "system" 时，DNS 查询失败、或者 1 秒还没回答，就经隧道去问
+# servers。容器里系统分不清「没有这个域名」和「DNS 拒绝查询」，所以前者也会经
+# 隧道求证一次；要完全按容器 DNS 的回答来，设为 false。
+fallback = true
+# v0.7.0：查询没有得到回答之后隔多久再查同一个域名（此前按 negative_ttl，5 秒）
+failure_ttl = "1s"
+# v0.7.0：查询没有得到回答时，过期不超过这么久的旧结果继续用（"0s" 关闭）
+stale_ttl = "1h"
 max_cache_entries = 4096

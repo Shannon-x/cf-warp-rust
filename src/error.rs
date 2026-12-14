@@ -28,6 +28,16 @@ pub enum Error {
     #[error("DNS lookup returned no IPv4 result for {0}")]
     DnsNoIpv4(String),
 
+    /// 域名查询没有得到回答（超时、服务器报错），连后备路径和过期的缓存都没有
+    /// 可用的。和「这个域名没有地址」不是一回事。
+    #[error("DNS lookup for {0} got no answer (resolver timed out or failed)")]
+    DnsLookupFailed(String),
+
+    /// 选定了只用某一族出口，而这一族地址的查询没有得到回答：不知道目标有没有
+    /// 这一族的地址，所以不改走另一族。
+    #[error("DNS lookup for the {0} address got no answer; not falling back to the other family")]
+    FamilyLookupFailed(&'static str),
+
     #[error("SOCKS5: {0}")]
     Socks(#[from] fast_socks5::SocksError),
 

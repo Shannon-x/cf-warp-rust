@@ -53,12 +53,12 @@
 
 use crate::config::ReputationConfig;
 use crate::dns::Resolver;
-use crate::family::{Family, FamilySelector};
+use crate::family::Family;
+use crate::pool::TunnelSlot;
 use crate::supervisor::SupervisorEvent;
-use crate::tunnel::{ProbeDialer, Tunnel};
+use crate::tunnel::ProbeDialer;
 use metrics::{counter, gauge};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -68,12 +68,13 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 use wireguard_netstack::TcpConnection as NetstackTcpConnection;
 
-/// 探测结果计数，带 `result` 标签：`clean` / `flagged` / `cn_region` /
-/// `inconclusive`。
+/// 探测结果计数，带 `tunnel` 标签和 `result` 标签：`clean` / `flagged` /
+/// `cn_region` / `inconclusive`。
 pub const M_REPUTATION_CHECK: &str = "warp_rust_reputation_check_total";
-/// 当前出口 IP 是否被标记（1 = 被标记）。
+/// 这条隧道当前的出口 IP 是否被标记（1 = 被标记），带 `tunnel` 标签。
 pub const M_REPUTATION_FLAGGED: &str = "warp_rust_reputation_flagged";
-/// 当前出口 IP 是否被 Google 当成中国大陆 IP（1 = 是）。
+/// 这条隧道当前的出口 IP 是否被 Google 当成中国大陆 IP（1 = 是），带 `tunnel`
+/// 标签。
 pub const M_REPUTATION_CN_REGION: &str = "warp_rust_reputation_cn_region";
 
 /// 读响应时最多保留这么多字节。拦截页只有几 KB；正常结果页可能有几百 KB，
@@ -709,31 +710,35 @@ fn trace_target(
         .or_else(|| addrs.iter().find(reachable).copied())
 }
 
-fn record(verdict: &Verdict) {
+fn record(tunnel: &str, verdict: &Verdict) {
     let result = match verdict {
         Verdict::Clean => "clean",
         Verdict::Flagged(_) => "flagged",
         Verdict::ChinaRegion(_) => "cn_region",
         Verdict::Inconclusive(_) => "inconclusive",
     };
-    counter!(M_REPUTATION_CHECK, "result" => result).increment(1);
+    counter!(M_REPUTATION_CHECK, "tunnel" => tunnel.to_owned(), "result" => result).increment(1);
 }
 
-/// 周期性探测当前出口；实际在用的那一族连续 `confirm_checks` 次有问题（被标记，
-/// 或被当成中国大陆 IP）后通知 supervisor 换 IP。
+/// 周期性探测 `slot` 这条隧道当前的出口；实际在用的那一族连续 `confirm_checks`
+/// 次有问题（被标记，或被当成中国大陆 IP）后通知它的 supervisor 换 IP。
 ///
-/// 这个任务只负责「发现」。新连接走哪一族由 `families` 根据每一轮的结果决定；
-/// 要不要换、多久能换一次由 supervisor 决定——那里有冷却、每小时上限和地区
-/// 止损，这里不必关心。
+/// 每条隧道是不同的账号、不同的出口 IP，所以各探各的：哪一条被拦就只换哪一条。
+///
+/// 这个任务只负责「发现」。新连接走哪一族由这条隧道的 `families` 根据每一轮的
+/// 结果决定；要不要换、多久能换一次由 supervisor 决定——那里有冷却、每小时上限
+/// 和地区止损，这里不必关心。
 pub async fn monitor_loop(
-    tunnel: Arc<Tunnel>,
+    slot: Arc<TunnelSlot>,
     resolver: Arc<Resolver>,
     cfg: ReputationConfig,
-    families: Arc<FamilySelector>,
-    healthy: Arc<AtomicBool>,
     tx: mpsc::Sender<SupervisorEvent>,
     cancel: CancellationToken,
 ) {
+    let families = slot.families.clone();
+    let tunnel_label = slot.label().to_owned();
+    let flagged_gauge = gauge!(M_REPUTATION_FLAGGED, "tunnel" => tunnel_label.clone());
+    let cn_region_gauge = gauge!(M_REPUTATION_CN_REGION, "tunnel" => tunnel_label.clone());
     info!(
         interval = ?cfg.check_interval,
         confirm_checks = cfg.confirm_checks,
@@ -766,11 +771,11 @@ pub async fn monitor_loop(
         } else {
             STARTUP_POLL
         };
-        if !healthy.load(Ordering::Acquire) {
+        if !slot.is_healthy() {
             delay = retry_delay;
             continue;
         }
-        let Ok(dialer) = tunnel.probe_dialer() else {
+        let Ok(dialer) = slot.tunnel.probe_dialer() else {
             delay = retry_delay;
             continue;
         };
@@ -784,7 +789,7 @@ pub async fn monitor_loop(
             policy = ?seen.policy,
             "exit IP reputation check"
         );
-        record(&seen.verdict);
+        record(&tunnel_label, &seen.verdict);
         let (problem, reason) = match seen.verdict {
             Verdict::Clean => {
                 if streak > 0 || reported.is_some() {
@@ -792,8 +797,8 @@ pub async fn monitor_loop(
                 }
                 streak = 0;
                 reported = None;
-                gauge!(M_REPUTATION_FLAGGED).set(0.0);
-                gauge!(M_REPUTATION_CN_REGION).set(0.0);
+                flagged_gauge.set(0.0);
+                cn_region_gauge.set(0.0);
                 continue;
             }
             Verdict::Inconclusive(reason) => {
@@ -808,10 +813,10 @@ pub async fn monitor_loop(
         };
         match problem {
             // 被拦截时请求到不了搜索那一步，地区是否正常这一轮看不出来，保持原值。
-            ExitProblem::Flagged => gauge!(M_REPUTATION_FLAGGED).set(1.0),
+            ExitProblem::Flagged => flagged_gauge.set(1.0),
             ExitProblem::ChinaRegion => {
-                gauge!(M_REPUTATION_FLAGGED).set(0.0);
-                gauge!(M_REPUTATION_CN_REGION).set(1.0);
+                flagged_gauge.set(0.0);
+                cn_region_gauge.set(1.0);
             }
         }
         streak += 1;

@@ -12,6 +12,7 @@ use metrics::gauge;
 use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -28,6 +29,45 @@ pub struct TransportTuning {
     pub netstack_shards: usize,
     /// 全部连接共用的缓冲内存预算。换代时新旧隧道同时存在，所以必须是同一个。
     pub buffer_budget: Option<BufferBudget>,
+}
+
+/// 任意两次注册之间的最小间隔（同一轮换 IP 里连着试几个账户时也是它）。
+pub const REGISTER_SPACING: Duration = Duration::from_secs(3);
+
+/// 全进程共用的注册节拍：同一时刻只有一个注册请求在路上，并且和上一次注册
+/// 之间至少隔开调用方要求的时间。
+///
+/// 每条隧道有自己的 [`AccountManager`]，各管各的账号文件；但注册接口是按来源
+/// IP 限流的，几条隧道同时去注册（启动时补齐新号、同时被标记而换 IP）等于把
+/// 请求叠在一起。把它们排成一队，就和只有一条隧道时的节奏一样。
+#[derive(Default)]
+pub struct RegisterPacer {
+    /// 上一次注册请求结束的时刻。锁在整个注册请求期间一直持有。
+    last: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl RegisterPacer {
+    /// 排队等到轮到自己、并且距上一次注册已满 `min_gap`，然后执行 `register`。
+    async fn run<T, Fut>(&self, min_gap: Duration, register: impl FnOnce() -> Fut) -> T
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        let mut last = self.last.lock().await;
+        if let Some(previous) = *last {
+            let wait = min_gap.saturating_sub(previous.elapsed());
+            if !wait.is_zero() {
+                debug!(
+                    wait_ms = wait.as_millis() as u64,
+                    "spacing out WARP registrations"
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+        let outcome = register().await;
+        // 失败的请求同样计入限流，所以不看结果都记。
+        *last = Some(tokio::time::Instant::now());
+        outcome
+    }
 }
 
 /// 持久化文件的形状
@@ -56,6 +96,11 @@ pub struct AccountCandidate {
 pub struct AccountManager {
     cfg: WarpConfig,
     tuning: TransportTuning,
+    /// 这条隧道的账号文件所在目录。
+    account_dir: PathBuf,
+    /// 隧道编号。第 0 条沿用数据目录下原来的账号。
+    tunnel: usize,
+    pacer: Arc<RegisterPacer>,
     /// 锁定一切会改 `account.json` 或调 WARP API 的操作，确保注册冷却被严格遵守
     api_lock: Mutex<()>,
     /// 内存中的最近重注册尝试。候选隧道握手失败时不会覆盖旧
@@ -64,17 +109,33 @@ pub struct AccountManager {
 }
 
 impl AccountManager {
-    pub fn new(cfg: WarpConfig, tuning: TransportTuning) -> Self {
+    /// 第 `tunnel` 条隧道的账号管理器，账号文件放在 `account_dir` 下。几条隧道
+    /// 共用同一个 `pacer`。
+    pub fn new(
+        cfg: WarpConfig,
+        tuning: TransportTuning,
+        tunnel: usize,
+        account_dir: PathBuf,
+        pacer: Arc<RegisterPacer>,
+    ) -> Self {
         Self {
             cfg,
             tuning,
+            account_dir,
+            tunnel,
+            pacer,
             api_lock: Mutex::new(()),
             last_register_attempt: ParkingMutex::new(None),
         }
     }
 
     fn account_path(&self) -> PathBuf {
-        self.cfg.data_dir.join("account.json")
+        self.account_dir.join("account.json")
+    }
+
+    /// 账号文件是否已经存在（存在就不需要注册，启动时可以马上建联）。
+    pub fn has_account(&self) -> bool {
+        self.account_path().is_file()
     }
 
     fn apply_transport_tuning(&self, wg_config: &mut WireGuardConfig) {
@@ -121,8 +182,17 @@ impl AccountManager {
             });
         }
 
-        info!("no account.json found; registering with Cloudflare WARP");
-        let candidate = self.register_candidate().await?;
+        info!(
+            path = %path.display(),
+            "no account.json found; registering with Cloudflare WARP"
+        );
+        // 第 0 条是程序原本就有的那个账号，照旧立刻注册。多出来的隧道是成批
+        // 补注册的，之间隔开 `tunnel_register_spacing`。
+        let gap = match self.tunnel {
+            0 => REGISTER_SPACING,
+            _ => self.cfg.tunnel_register_spacing.max(REGISTER_SPACING),
+        };
+        let candidate = self.register_candidate(gap).await?;
         persistence::save(&path, &candidate.account_file)?;
         Ok(AccountSnapshot {
             wg_config: candidate.wg_config,
@@ -167,7 +237,7 @@ impl AccountManager {
             *last_attempt = Some(Instant::now());
         }
 
-        self.register_candidate().await
+        self.register_candidate(REGISTER_SPACING).await
     }
 
     /// 为「换出口 IP」注册一个全新的候选账户，**不受 `register_cooldown` 约束**。
@@ -182,7 +252,7 @@ impl AccountManager {
     pub async fn register_fresh(&self) -> Result<AccountCandidate> {
         let _guard = self.api_lock.lock().await;
         *self.last_register_attempt.lock() = Some(Instant::now());
-        self.register_candidate().await
+        self.register_candidate(REGISTER_SPACING).await
     }
 
     /// 向 Cloudflare 注销一个不再使用的设备注册。失败只影响云端的整洁，调用方
@@ -230,14 +300,15 @@ impl AccountManager {
         persistence::save(&self.account_path(), file)
     }
 
-    async fn register_candidate(&self) -> Result<AccountCandidate> {
+    /// `min_gap`：距全进程上一次注册至少隔这么久（见 [`RegisterPacer`]）。
+    async fn register_candidate(&self, min_gap: Duration) -> Result<AccountCandidate> {
         let options = RegistrationOptions {
             device_model: self.cfg.device_model.clone(),
             license_key: self.cfg.license_key.clone(),
             teams: None,
         };
 
-        let (mut wg_config, credentials) = register(options).await?;
+        let (mut wg_config, credentials) = self.pacer.run(min_gap, || register(options)).await?;
         // 注入用户配置的传输参数（覆盖 warp-wireguard-gen 返回的默认值）
         self.apply_transport_tuning(&mut wg_config);
         info!(
@@ -259,5 +330,52 @@ impl AccountManager {
                 registered_at: now,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 注册请求排成一队：同一时刻只有一个在路上，相邻两个之间隔开各自要求的
+    /// 时间（从上一个结束算起）。
+    #[tokio::test(start_paused = true)]
+    async fn registrations_are_serialized_and_spaced() {
+        let pacer = Arc::new(RegisterPacer::default());
+        let started = tokio::time::Instant::now();
+        let call = |gap: Duration| {
+            let pacer = pacer.clone();
+            tokio::spawn(async move {
+                pacer
+                    .run(gap, || async {
+                        let at = started.elapsed();
+                        // 一次注册请求本身要 1 秒。
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        at
+                    })
+                    .await
+            })
+        };
+        // 第一个不用等；第二个要求隔 30 秒；第三个只要求 3 秒。
+        let first = call(Duration::from_secs(30));
+        tokio::task::yield_now().await;
+        let second = call(Duration::from_secs(30));
+        tokio::task::yield_now().await;
+        let third = call(REGISTER_SPACING);
+
+        assert_eq!(first.await.unwrap(), Duration::ZERO);
+        assert_eq!(second.await.unwrap(), Duration::from_secs(1 + 30));
+        assert_eq!(third.await.unwrap(), Duration::from_secs(1 + 30 + 1 + 3));
+    }
+
+    /// 上一次注册已经过去很久时不再额外等待。
+    #[tokio::test(start_paused = true)]
+    async fn an_old_registration_does_not_delay_the_next_one() {
+        let pacer = RegisterPacer::default();
+        pacer.run(Duration::from_secs(30), || async {}).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let before = tokio::time::Instant::now();
+        pacer.run(Duration::from_secs(30), || async {}).await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
     }
 }

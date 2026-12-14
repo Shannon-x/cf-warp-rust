@@ -26,12 +26,12 @@
 
 use crate::config::HealthConfig;
 use crate::dns::Resolver;
-use crate::egress::EgressStats;
 use crate::error::Error;
 use crate::metrics::{
     M_EGRESS_CANARY_OVERRIDE, M_EGRESS_DEGRADED, M_HANDSHAKE_STALE, M_PROBE_CONFIRM_RECOVERED,
     M_PROBE_FAIL, M_PROBE_OK, M_PROBE_OVERRIDDEN_BY_TRAFFIC, M_PROBE_TARGET_FAIL,
 };
+use crate::pool::TunnelSlot;
 use crate::supervisor::SupervisorEvent;
 use crate::tunnel::Tunnel;
 use metrics::counter;
@@ -58,11 +58,11 @@ const UNHEALTHY_INTERVAL: Duration = Duration::from_secs(10);
 /// 每个金丝雀域名最多尝试这么多个解析结果。
 const CANARY_ADDRS_PER_HOST: usize = 2;
 
-/// 探针循环需要的全部依赖。
+/// 探针循环需要的全部依赖。每条隧道有自己的一个探针循环。
 pub struct ProbeContext {
-    pub tunnel: Arc<Tunnel>,
+    /// 被探测的那条隧道：经它拨号，看它自己的业务拨号成败。
+    pub slot: Arc<TunnelSlot>,
     pub cfg: HealthConfig,
-    pub egress: Arc<EgressStats>,
     pub resolver: Arc<Resolver>,
     /// supervisor 在每次恢复动作结束后 notify，让探针立刻复查而不是等下一个周期。
     pub reprobe: Arc<Notify>,
@@ -89,6 +89,7 @@ pub async fn probe_loop(
     tx: mpsc::Sender<SupervisorEvent>,
     cancel: CancellationToken,
 ) {
+    let tunnel_label = ctx.slot.label().to_owned();
     let mut degraded_rounds: u32 = 0;
     // 第一轮立即执行：启动时只验证了 WireGuard 握手，尚未验证公网出口；不能在
     // 第一个 30s 窗口里把半健康隧道暴露为 ready。
@@ -114,11 +115,11 @@ pub async fn probe_loop(
         let evt = match outcome {
             Ok(()) => {
                 trace!("probe ok");
-                counter!(M_PROBE_OK).increment(1);
+                counter!(M_PROBE_OK, "tunnel" => tunnel_label.clone()).increment(1);
                 SupervisorEvent::ProbeOk { observed_at }
             }
             Err(reason) => {
-                counter!(M_PROBE_FAIL).increment(1);
+                counter!(M_PROBE_FAIL, "tunnel" => tunnel_label.clone()).increment(1);
                 SupervisorEvent::ProbeFailed {
                     reason,
                     observed_at,
@@ -135,44 +136,35 @@ pub async fn probe_loop(
 /// 跑一轮健康判定。`Err` 携带要上报的故障原因。
 async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), String> {
     let cfg = &ctx.cfg;
-    let stale_handshake = ctx
-        .tunnel
+    let tunnel = &ctx.slot.tunnel;
+    let egress = &ctx.slot.egress;
+    let label = || ctx.slot.label().to_owned();
+    let stale_handshake = tunnel
         .time_since_last_handshake()
         .filter(|since| *since > HANDSHAKE_STALE_AFTER);
 
-    let mut probe = probe_targets(
-        ctx.tunnel.clone(),
-        &cfg.targets,
-        cfg.min_successes,
-        cfg.timeout,
-    )
-    .await;
+    let mut probe = probe_targets(&ctx.slot, &cfg.targets, cfg.min_successes, cfg.timeout).await;
 
     // 反证 1：单轮失败先复核。同时记下复核期间的业务拨号情况。
     let mut during_confirm = None;
     if let Err(first) = &probe {
         if !cfg.confirm_delay.is_zero() {
             debug!(error = %first, delay = ?cfg.confirm_delay, "probe round failed; confirming");
-            let before = ctx.egress.totals();
+            let before = egress.totals();
             tokio::time::sleep(cfg.confirm_delay).await;
-            let confirm = probe_targets(
-                ctx.tunnel.clone(),
-                &cfg.targets,
-                cfg.min_successes,
-                cfg.timeout,
-            )
-            .await;
+            let confirm =
+                probe_targets(&ctx.slot, &cfg.targets, cfg.min_successes, cfg.timeout).await;
             if confirm.is_ok() {
-                counter!(M_PROBE_CONFIRM_RECOVERED).increment(1);
+                counter!(M_PROBE_CONFIRM_RECOVERED, "tunnel" => label()).increment(1);
                 info!(first_error = %first, "健康探针首轮失败、复核通过，视为瞬时抖动");
             }
-            during_confirm = Some(ctx.egress.totals().since(before));
+            during_confirm = Some(egress.totals().since(before));
             probe = confirm;
         }
     }
 
     // 业务窗口必须**每轮都取走**，否则旧数据会一直累积并污染后续判断。
-    let window = ctx.egress.take_window();
+    let window = egress.take_window();
     if window.is_degraded() {
         *degraded_rounds = degraded_rounds.saturating_add(1);
     } else {
@@ -182,7 +174,7 @@ async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), 
     if let Err(e) = probe {
         // 反证 2：探针目标不通，但真实业务在通。
         if let Some(during) = during_confirm.filter(|during| during.is_flowing()) {
-            counter!(M_PROBE_OVERRIDDEN_BY_TRAFFIC).increment(1);
+            counter!(M_PROBE_OVERRIDDEN_BY_TRAFFIC, "tunnel" => label()).increment(1);
             warn!(
                 error = %e,
                 business_ok = during.ok,
@@ -193,7 +185,7 @@ async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), 
         }
         let mut reason = e.to_string();
         if let Some(since) = stale_handshake {
-            counter!(M_HANDSHAKE_STALE).increment(1);
+            counter!(M_HANDSHAKE_STALE, "tunnel" => label()).increment(1);
             reason = format!("{reason}; WireGuard handshake stale for {since:?}");
         }
         debug!(reason, "probe failed");
@@ -206,7 +198,7 @@ async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), 
         let canaries = probe_canaries(ctx).await;
         match canaries {
             Some((reachable, total)) if canary_passed(reachable, total) => {
-                counter!(M_EGRESS_CANARY_OVERRIDE).increment(1);
+                counter!(M_EGRESS_CANARY_OVERRIDE, "tunnel" => label()).increment(1);
                 warn!(
                     ok = window.ok,
                     failed = window.failed,
@@ -216,7 +208,7 @@ async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), 
                 );
             }
             other => {
-                counter!(M_EGRESS_DEGRADED).increment(1);
+                counter!(M_EGRESS_DEGRADED, "tunnel" => label()).increment(1);
                 let canary_note = match other {
                     Some((reachable, total)) => {
                         format!("; canaries reachable {reachable}/{total}")
@@ -243,14 +235,14 @@ async fn run_round(ctx: &ProbeContext, degraded_rounds: &mut u32) -> Result<(), 
 }
 
 async fn probe_targets(
-    tunnel: Arc<Tunnel>,
+    slot: &TunnelSlot,
     targets: &[SocketAddr],
     min_successes: usize,
     timeout: Duration,
 ) -> Result<(), Error> {
     let mut probes = tokio::task::JoinSet::new();
     for &target in targets {
-        let tunnel = tunnel.clone();
+        let tunnel = slot.tunnel.clone();
         probes.spawn(async move { (target, probe_once(&tunnel, target, timeout).await) });
     }
 
@@ -263,7 +255,12 @@ async fn probe_targets(
         match result {
             Ok((_target, Ok(()))) => successes += 1,
             Ok((target, Err(e))) => {
-                counter!(M_PROBE_TARGET_FAIL, "target" => target.to_string()).increment(1);
+                counter!(
+                    M_PROBE_TARGET_FAIL,
+                    "tunnel" => slot.label().to_owned(),
+                    "target" => target.to_string()
+                )
+                .increment(1);
                 failures.push(format!("{target}: {e}"));
             }
             Err(e) => failures.push(format!("probe task: {e}")),
@@ -313,7 +310,7 @@ async fn probe_canaries(ctx: &ProbeContext) -> Option<(usize, usize)> {
     let timeout = ctx.cfg.timeout;
     let mut probes = tokio::task::JoinSet::new();
     for (host, port) in hosts {
-        let tunnel = ctx.tunnel.clone();
+        let tunnel = ctx.slot.tunnel.clone();
         let resolver = ctx.resolver.clone();
         probes.spawn(async move {
             let attempt = async {

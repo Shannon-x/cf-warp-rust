@@ -8,49 +8,129 @@
 //! 两种 mode：
 //! - `System`：走宿主 `tokio::net::lookup_host`（默认）；省心但 DNS 报文泄漏
 //! - `Tunnel`：隧道内 UDP 拨 `[1.1.1.1:53, 1.0.0.1:53]`，手写 DNS wire format
+//!
+//! # 「查询失败」和「没有记录」是两回事（v0.7.0）
+//!
+//! 现场一台机器的本机 DNS 服务一阵一阵超时、最忙时拒绝新查询，24 小时里有两千
+//! 多个连接因为「域名解析不出地址」失败。本机 DNS 坏了不是这里能修的，但此前
+//! 的实现把它放大了：
+//!
+//! - **只问一处**。`System` 模式下本机 DNS 不回答，请求就失败——而隧道明明是
+//!   通的，经它问 1.1.1.1 只要几十毫秒。
+//! - **失败被当成「没有这个域名」缓存 5 秒**。一次超时之后，同一个域名 5 秒内
+//!   的请求连查都不查，直接失败。
+//! - **已经知道的地址用不上**。缓存 60 秒过期，过期后查询失败就没有地址可用，
+//!   哪怕一分钟前刚解析出来过。
+//! - `System` 模式下一次解析调两次 `getaddrinfo`（A、AAAA 各一次，每次它自己
+//!   又各查一遍两种记录），本机 DNS 收到的查询量是需要的两倍。
+//!
+//! 现在一次查询的结论分三种（[`Answer`]）：有记录、服务器明确回答没有、没有
+//! 得到回答。只有前两种是结论；第三种的处理是：
+//!
+//! 1. **换一条路再问**（`[dns] fallback`，默认开）：`System` 失败、或者 1 秒
+//!    还没回答，就同时经隧道去问 `servers`，谁先给出明确的回答用谁的。只有这
+//!    一个方向：`Tunnel` 模式不会回头问本机 DNS（选它就是为了域名不出现在本机
+//!    DNS 的查询里）。隧道内查询 0.4 秒没有回答就向下一个服务器（多条隧道时也
+//!    换一条隧道）再发一次，丢一个包不至于整次失败，也不用等满超时。
+//! 2. **沿用刚过期的结果**（`stale_ttl`，默认 1 小时）：两条路都问不到，而这个
+//!    域名不久前解析出来过，就继续用那一份地址。
+//! 3. 都不行才失败，并且只缓存 `failure_ttl`（默认 1 秒），不是 5 秒。服务器
+//!    明确回答「没有」的仍然缓存 `negative_ttl`。
+//!
+//! 另外，某一族的查询失败不等于目标没有那一族的地址：[`Resolved`] 把这一点
+//! 交给调用方，选定了「只用 IPv6」时不会因为 AAAA 查询超时就改走 IPv4。
 
 use crate::config::{DnsConfig, DnsMode};
 use crate::error::{Error, Result};
 use crate::metrics::{
-    M_DNS_CACHE_HIT, M_DNS_NEGATIVE_CACHE_HIT, M_DNS_QUERY, M_DNS_QUERY_FAIL,
-    M_DNS_SINGLEFLIGHT_DEDUP,
+    M_DNS_CACHE_HIT, M_DNS_FALLBACK, M_DNS_LOOKUP_FAILED, M_DNS_NEGATIVE_CACHE_HIT, M_DNS_QUERY,
+    M_DNS_QUERY_FAIL, M_DNS_SINGLEFLIGHT_DEDUP, M_DNS_STALE_SERVED,
 };
-use crate::tunnel::Tunnel;
+use crate::pool::TunnelPool;
 use metrics::counter;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
 use tokio::sync::watch;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 type RecordSet = Arc<Vec<IpAddr>>;
 
-/// 缓存项：同一类型的完整记录集。
-///
-/// `records = None` 代表 negative cache：上一次查询失败（NXDOMAIN / no record /
-/// 网络错误），在 `expires` 之前直接返回 Err，不再打 DNS。
-#[derive(Clone)]
-struct CacheEntry {
-    records: Option<RecordSet>,
-    expires: Instant,
+/// 一次查询（一个名字、一种记录）的结论。
+#[derive(Debug, Clone)]
+enum Answer {
+    /// 有记录。
+    Records(RecordSet),
+    /// 服务器明确回答了：这个名字没有这一类记录（名字不存在，或者存在但没有
+    /// 这类记录）。
+    Empty,
+    /// 没有得到回答：超时、服务器报错、网络不通。**不说明**这个名字没有记录。
+    Failed,
 }
 
-/// Singleflight 共享给所有 waiter 的结果载荷。
-///
-/// `Error` 不实现 Clone，所以这里只承载 `RecordSet | ()`：
-/// waiter 取到 `Err(())` 后调用 `neg_err(host, qtype)` 重建与 cache hit 路径完全
-/// 一致的 `Error` 变体（`DnsNoIpv4` / `Other("no AAAA …")`），从而保留对外的错误
-/// 变体类型语义——外部 `matches!(err, Error::DnsNoIpv4(_))` 等模式匹配不受影响。
-type SingleflightResult = std::result::Result<RecordSet, ()>;
+impl Answer {
+    fn records(&self) -> Option<&RecordSet> {
+        match self {
+            Self::Records(records) => Some(records),
+            Self::Empty | Self::Failed => None,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+/// 一次双栈解析的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// 候选地址，IPv6 在前、两族交错。非空。
+    pub addrs: Vec<SocketAddr>,
+    /// A 记录的查询没有得到回答：不知道目标有没有 IPv4 地址。
+    pub v4_unknown: bool,
+    /// AAAA 记录的查询没有得到回答：不知道目标有没有 IPv6 地址。
+    pub v6_unknown: bool,
+}
+
+impl Resolved {
+    /// 不需要查询就知道的地址（客户端直接给了 IP）。
+    pub fn known(addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            addrs,
+            v4_unknown: false,
+            v6_unknown: false,
+        }
+    }
+}
+
+/// 缓存项：同一类型的一次查询结论。
+#[derive(Clone)]
+struct CacheEntry {
+    answer: Answer,
+    /// 在这之前直接用，不再查询。
+    expires: Instant,
+    /// 有记录的条目过期之后还留到这个时刻：重新查询而查询失败时拿它顶上。
+    /// 其余条目和 `expires` 相同。
+    stale_until: Instant,
+}
 
 /// `in_flight` map value：leader 派生出的 Receiver 模板，waiter clone 后独立 await。
-/// 类型展开后是 `watch::Receiver<Option<Arc<Result<RecordSet, ()>>>>`，
-/// 多层嵌套触发
-/// clippy::type_complexity；起 alias 让结构体定义可读。
-type SingleflightSlot = watch::Receiver<Option<Arc<SingleflightResult>>>;
+type SingleflightSlot = watch::Receiver<Option<Answer>>;
+
+/// 一条查询路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// 本机的解析器（`getaddrinfo`）。
+    System,
+    /// 经隧道问 `[dns] servers`。
+    Tunnel,
+}
 
 /// 解析器实例,跨 SOCKS5 连接 / UDP 会话共享（`Arc<Resolver>`）。
 pub struct Resolver {
@@ -59,11 +139,18 @@ pub struct Resolver {
     timeout: Duration,
     cache_ttl: Duration,
     negative_ttl: Duration,
+    failure_ttl: Duration,
+    stale_ttl: Duration,
+    /// 主路径问不到时是否换另一条路径再问。
+    fallback: bool,
     max_cache_entries: usize,
-    tunnel: Option<Arc<Tunnel>>,
+    /// 隧道内 DNS 走哪条隧道由池子现挑（见 [`TunnelPool::dns_tunnel`]）。
+    pool: Option<Arc<TunnelPool>>,
     /// 缓存按 (host, qtype) 分键。qtype=1 (A) / 28 (AAAA)
     cache: Mutex<HashMap<(String, u16), CacheEntry>>,
     /// Singleflight 去重：同一 (host, qtype) 的并发查询共用一次实际 DNS 请求。
+    /// `qtype = 0`（[`QTYPE_BOTH`]）是 `System` 路径上「一次 `getaddrinfo` 查两种
+    /// 记录」的那一次调用。
     ///
     /// map value 是 leader 持有的 `watch::Sender` 派生出的 `Receiver` 模板，**仅**
     /// 供 waiter clone 出独立 Receiver 使用；leader 自己另持 owned Sender 发布结果，
@@ -74,28 +161,51 @@ pub struct Resolver {
     /// 持锁原则：**绝不**跨 await 持有此 Mutex（parking_lot 不可重入，跨 await
     /// 会死锁/阻塞 executor）。只在短临界区里 get/insert/remove，然后释放再 await。
     in_flight: Mutex<HashMap<(String, u16), SingleflightSlot>>,
-    /// 测试 hook：若 Some，则 `query_record` 走 mock，不再调用真实 DNS。
+    /// 测试 hook：若 Some，主路径走这个 mock，不再调用真实 DNS。
     #[cfg(test)]
     mock: Option<Arc<tests::MockBackend>>,
+    /// 测试 hook：另一条路径（后备）走这个 mock。
+    #[cfg(test)]
+    mock_fallback: Option<Arc<tests::MockBackend>>,
 }
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
+/// 不是真的记录类型：`System` 路径上两种记录一起查的那一次调用，只用作
+/// singleflight 的键。
+const QTYPE_BOTH: u16 = 0;
+
+/// 隧道内查询：第一次发出去这么久还没有回答，就再问一次（换下一个服务器，
+/// 多条隧道时也换一条隧道）。之后每次间隔加倍，到 [`TUNNEL_DNS_MAX_GAP`] 为止。
+const TUNNEL_DNS_FIRST_RETRY: Duration = Duration::from_millis(400);
+/// 隧道内查询两次之间最长隔多久。
+const TUNNEL_DNS_MAX_GAP: Duration = Duration::from_secs(1);
+/// 隧道内一次查询最多发几次。
+const TUNNEL_DNS_MAX_TRIES: usize = 6;
+/// 主路径最多等这么久没有回答，就同时去问另一条路径。
+const FALLBACK_AFTER: Duration = Duration::from_secs(1);
+/// 沿用过期结果期间，至少隔这么久才再去查一次。
+const STALE_RETRY_MIN: Duration = Duration::from_secs(1);
 
 impl Resolver {
-    pub fn new(cfg: &DnsConfig, tunnel: Arc<Tunnel>) -> Self {
+    pub fn new(cfg: &DnsConfig, pool: Arc<TunnelPool>) -> Self {
         Self {
             mode: cfg.mode,
             servers: cfg.servers.clone(),
             timeout: cfg.timeout,
             cache_ttl: cfg.cache_ttl,
             negative_ttl: cfg.negative_ttl,
+            failure_ttl: cfg.failure_ttl,
+            stale_ttl: cfg.stale_ttl,
+            fallback: cfg.fallback,
             max_cache_entries: cfg.max_cache_entries,
-            tunnel: Some(tunnel),
+            pool: Some(pool),
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             #[cfg(test)]
             mock: None,
+            #[cfg(test)]
+            mock_fallback: None,
         }
     }
 
@@ -106,110 +216,131 @@ impl Resolver {
             return Ok(SocketAddrV4::new(ip, port));
         }
         let key = host.to_ascii_lowercase();
-        match self.lookup_cache(&key, QTYPE_A) {
-            Some(Some(records)) => {
+        let answer = match self.lookup_cache(&key, QTYPE_A) {
+            Some(answer) => {
                 counter!(M_DNS_CACHE_HIT).increment(1);
-                let v4 = records.iter().find_map(|ip| match ip {
-                    IpAddr::V4(v4) => Some(*v4),
+                if answer.records().is_none() {
+                    counter!(M_DNS_NEGATIVE_CACHE_HIT).increment(1);
+                }
+                answer
+            }
+            None => {
+                counter!(M_DNS_QUERY).increment(1);
+                // singleflight：并发同一 host 的 A 查询合并
+                self.query_record_dedup(&key, QTYPE_A).await
+            }
+        };
+        match answer {
+            Answer::Records(records) => records
+                .iter()
+                .find_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(SocketAddrV4::new(*v4, port)),
                     IpAddr::V6(_) => None,
-                });
-                return v4
-                    .map(|ip| SocketAddrV4::new(ip, port))
-                    .ok_or_else(|| Error::DnsNoIpv4(host.to_owned()));
-            }
-            Some(None) => {
-                counter!(M_DNS_NEGATIVE_CACHE_HIT).increment(1);
-                return Err(Error::DnsNoIpv4(host.to_owned()));
-            }
-            None => {}
+                })
+                .ok_or_else(|| Error::DnsNoIpv4(host.to_owned())),
+            Answer::Empty => Err(Error::DnsNoIpv4(host.to_owned())),
+            Answer::Failed => Err(Error::DnsLookupFailed(host.to_owned())),
         }
-        counter!(M_DNS_QUERY).increment(1);
-        // singleflight：并发同一 host 的 A 查询合并
-        let records = self.query_record_dedup(&key, QTYPE_A).await?;
-        let v4 = records
-            .iter()
-            .find_map(|ip| match ip {
-                IpAddr::V4(v) => Some(*v),
-                IpAddr::V6(_) => None,
-            })
-            .ok_or_else(|| Error::DnsNoIpv4(host.to_owned()))?;
-        Ok(SocketAddrV4::new(v4, port))
     }
 
-    /// v0.2.1 双栈解析。返回候选 `SocketAddr` 列表，v6 排前面（happy eyeballs）。
-    /// 列表非空保证至少一条；空 → Err。
+    /// 双栈解析，只要地址。见 [`Self::resolve`]。
+    pub async fn resolve_dual(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        Ok(self.resolve(host, port).await?.addrs)
+    }
+
+    /// 双栈解析。返回候选 `SocketAddr` 列表（v6 排前面），以及哪一族的查询没有
+    /// 得到回答。列表非空保证至少一条；一个地址都没有 → Err：两族都明确没有
+    /// 记录是 [`Error::DnsNoIpv4`]，有一族没问到是 [`Error::DnsLookupFailed`]。
     ///
-    /// v0.3.x：加入 negative cache + singleflight。
-    /// - 若 A、AAAA 两个槽都命中（含负缓存）→ 不再发起任何 DNS 查询。
+    /// - 若 A、AAAA 两个槽都命中缓存 → 不再发起任何 DNS 查询。
     /// - 若只有一个槽命中 → 只查缺失那一边。
     /// - 同一 (host, qtype) 并发请求会被 singleflight 合并成一次。
-    pub async fn resolve_dual(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    pub async fn resolve(&self, host: &str, port: u16) -> Result<Resolved> {
         // 直接字面 IP：原样返回
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![SocketAddr::new(ip, port)]);
+            return Ok(Resolved::known(vec![SocketAddr::new(ip, port)]));
         }
 
         let key = host.to_ascii_lowercase();
         let cached_v4 = self.lookup_cache(&key, QTYPE_A);
         let cached_v6 = self.lookup_cache(&key, QTYPE_AAAA);
 
-        // 两个槽都有缓存 entry（无论正负）→ 完全跳过查询
-        if let (Some(v4), Some(v6)) = (cached_v4.clone(), cached_v6.clone()) {
-            counter!(M_DNS_CACHE_HIT).increment(1);
-            if v4.is_none() && v6.is_none() {
-                counter!(M_DNS_NEGATIVE_CACHE_HIT).increment(1);
+        match (&cached_v4, &cached_v6) {
+            // 两个槽都有缓存 entry（无论正负）→ 完全跳过查询
+            (Some(v4), Some(v6)) => {
+                counter!(M_DNS_CACHE_HIT).increment(1);
+                if v4.records().is_none() && v6.records().is_none() {
+                    counter!(M_DNS_NEGATIVE_CACHE_HIT).increment(1);
+                }
             }
-            return merge_dual(v6, v4, port, host);
+            _ => counter!(M_DNS_QUERY).increment(1),
         }
 
-        counter!(M_DNS_QUERY).increment(1);
-
-        // 对每一侧：若已缓存（含负缓存）→ 用缓存；否则发起 singleflight 查询
+        // 对每一侧：若已缓存 → 用缓存；否则发起 singleflight 查询
         let v4_fut = async {
             match cached_v4 {
-                Some(opt) => opt.ok_or_else(|| Error::DnsNoIpv4(host.to_owned())),
+                Some(answer) => answer,
                 None => self.query_record_dedup(&key, QTYPE_A).await,
             }
         };
         let v6_fut = async {
             match cached_v6 {
-                Some(opt) => opt.ok_or_else(|| Error::other(format!("no AAAA record for {host}"))),
+                Some(answer) => answer,
                 None => self.query_record_dedup(&key, QTYPE_AAAA).await,
             }
         };
-        let (a_res, aaaa_res) = tokio::join!(v4_fut, v6_fut);
-
-        let v4 = a_res.ok();
-        let v6 = aaaa_res.ok();
+        let (v4, v6) = tokio::join!(v4_fut, v6_fut);
         merge_dual(v6, v4, port, host)
     }
 
-    /// 返回：
-    /// - `Some(Some(ip))`：正向缓存命中
-    /// - `Some(None)`：负缓存命中（最近一次查询失败，未过期）
-    /// - `None`：缓存中没有该 entry（或已过期被回收）
-    fn lookup_cache(&self, host: &str, qtype: u16) -> Option<Option<RecordSet>> {
+    /// 缓存里还没过期的结论；没有（或者过期了）返回 `None`。
+    ///
+    /// 过期的「有记录」条目先不删：接下来的查询要是失败了，[`Self::settle`] 会
+    /// 拿它顶上。
+    fn lookup_cache(&self, host: &str, qtype: u16) -> Option<Answer> {
         let mut cache = self.cache.lock();
         let k = (host.to_owned(), qtype);
-        if let Some(e) = cache.get(&k).cloned() {
-            if e.expires > Instant::now() {
-                return Some(e.records);
-            }
+        let now = Instant::now();
+        let entry = cache.get(&k)?;
+        if entry.expires > now {
+            return Some(entry.answer.clone());
+        }
+        if entry.stale_until <= now {
             cache.remove(&k);
         }
         None
     }
 
-    /// 写入缓存。`records = None` 走负 TTL；缓存有硬上限，随机域名不能无界占内存。
-    fn store_cache(&self, host: String, qtype: u16, records: Option<RecordSet>) {
-        let ttl = if records.is_some() {
-            self.cache_ttl
-        } else {
-            self.negative_ttl
-        };
-        let mut cache = self.cache.lock();
+    /// 把一次查询的结论记进缓存，返回实际交给调用方的结论：查询失败而缓存里
+    /// 有刚过期的记录时，交回去的是那一份记录。
+    ///
+    /// 有记录缓存 `cache_ttl`，服务器明确回答没有缓存 `negative_ttl`，查询失败
+    /// 只缓存 `failure_ttl`。缓存有硬上限，随机域名不能无界占内存。
+    fn settle(&self, host: &str, qtype: u16, answer: Answer) -> Answer {
         let now = Instant::now();
-        let key = (host, qtype);
+        let key = (host.to_owned(), qtype);
+        let mut cache = self.cache.lock();
+        let (ttl, stale) = match &answer {
+            Answer::Records(_) => (self.cache_ttl, self.stale_ttl),
+            Answer::Empty => (self.negative_ttl, Duration::ZERO),
+            Answer::Failed => {
+                if let Some(entry) = cache.get_mut(&key) {
+                    if entry.answer.records().is_some() && entry.stale_until > now {
+                        counter!(M_DNS_STALE_SERVED).increment(1);
+                        debug!(host, qtype, "DNS lookup failed; reusing the expired answer");
+                        // 这段时间内直接用它，不再每个请求都去查一次。
+                        entry.expires =
+                            (now + self.failure_ttl.max(STALE_RETRY_MIN)).min(entry.stale_until);
+                        return entry.answer.clone();
+                    }
+                }
+                if self.failure_ttl.is_zero() {
+                    cache.remove(&key);
+                    return answer;
+                }
+                (self.failure_ttl, Duration::ZERO)
+            }
+        };
         // 不在每次写入时 retain/min_by_key 全表扫描：随机域名攻击会把
         // 其放大成 O(max_cache_entries) CPU。过期项在 lookup 时惰性删除；
         // 达到硬上限后 O(1) 淘汰一个现有键。
@@ -221,45 +352,57 @@ impl Resolver {
         cache.insert(
             key,
             CacheEntry {
-                records,
+                answer: answer.clone(),
                 expires: now + ttl,
+                stale_until: now + ttl + stale,
             },
         );
+        answer
     }
 
-    /// Singleflight 包装：同一 (host, qtype) 并发请求合并成一次实际查询。
+    /// 查一条记录并记进缓存；同一 (host, qtype) 的并发请求合并成一次实际查询。
+    async fn query_record_dedup(&self, host: &str, qtype: u16) -> Answer {
+        self.singleflight((host.to_owned(), qtype), || async {
+            let answer = self.query_record(host, qtype).await;
+            self.settle(host, qtype, answer)
+        })
+        .await
+    }
+
+    /// Singleflight：同一个 `key` 的并发调用只执行一次 `run`，其余的等它的结果。
     ///
     /// 协议（watch::channel 版，消除旧 `Notify` 实现的丢通知 race）：
     /// 1. 进来短锁查 `in_flight`：若已有 entry → waiter，clone Receiver 模板，**释放锁**
     ///    后 `rx.wait_for(|v| v.is_some()).await`。watch 语义保证：sender 提前 send
     ///    也能被刚 clone 出来的新 Receiver 立刻读到，不会丢醒。
     /// 2. 否则 → leader：构造 `watch::channel(None)`，把 Receiver 模板插入 in_flight，
-    ///    自己持 owned Sender，**释放锁**调用底层 `query_record`。
-    /// 3. leader 完成：写 cache → `tx.send(Some(Arc<SingleflightResult>))` →
-    ///    短锁 remove in_flight。send 必然成功（map 里仍持一份 Receiver 模板）。
-    /// 4. 退化路径：sender 异常 drop（leader panic）→ waiter `wait_for` 返回 `Err(_)`
-    ///    → 兜底自查一次 `query_record`，绝不死等。
+    ///    自己持 owned Sender，**释放锁**执行 `run`。
+    /// 3. leader 完成：`tx.send(Some(answer))` → 短锁 remove in_flight。send 必然
+    ///    成功（map 里仍持一份 Receiver 模板）。
+    /// 4. 退化路径：sender 异常 drop（leader 被取消或 panic）→ waiter `wait_for`
+    ///    返回 `Err(_)` → 自己执行一次 `run`，绝不死等。
     ///
     /// 关键：`watch::Ref` 借用了 channel 的 RwLock，是 `!Send`；跨 `.await` 持有
     /// 会让整个 future 变 `!Send` → `tokio::spawn` 失败编译。所以 waiter 路径在
-    /// `wait_for().await` 拿到 guard 后**立刻**clone Arc + drop guard，再做后续匹配。
-    async fn query_record_dedup(&self, host: &str, qtype: u16) -> Result<RecordSet> {
-        let k = (host.to_owned(), qtype);
-
+    /// `wait_for().await` 拿到 guard 后**立刻**clone + drop guard，再做后续匹配。
+    async fn singleflight<Fut>(&self, key: (String, u16), run: impl FnOnce() -> Fut) -> Answer
+    where
+        Fut: Future<Output = Answer>,
+    {
         // 角色 enum 定义为函数局部：依赖 watch 通道类型，无外部使用者。
         enum Role {
-            Leader(watch::Sender<Option<Arc<SingleflightResult>>>),
-            Waiter(watch::Receiver<Option<Arc<SingleflightResult>>>),
+            Leader(watch::Sender<Option<Answer>>),
+            Waiter(SingleflightSlot),
         }
 
         // 阶段 1：短锁，决定角色
         let role = {
             let mut g = self.in_flight.lock();
-            if let Some(rx) = g.get(&k) {
+            if let Some(rx) = g.get(&key) {
                 Role::Waiter(rx.clone())
             } else {
-                let (tx, rx) = watch::channel::<Option<Arc<SingleflightResult>>>(None);
-                g.insert(k.clone(), rx);
+                let (tx, rx) = watch::channel::<Option<Answer>>(None);
+                g.insert(key.clone(), rx);
                 Role::Leader(tx)
             }
         };
@@ -267,39 +410,25 @@ impl Resolver {
         match role {
             Role::Waiter(mut rx) => {
                 counter!(M_DNS_SINGLEFLIGHT_DEDUP).increment(1);
-                // 关键：`wait_for` 返回的 `watch::Ref` 借用 channel 的 RwLock，
-                // 是 `!Send`；跨 `.await` 持有会让整个 future 变 `!Send`，所有
-                // caller 的 `tokio::spawn(resolver.resolve_*(…))` 编译失败。
-                //
-                // 这里**先**把结果从 guard 抽出（clone 一份 Option<Arc<…>>），
-                // 然后**显式 drop** guard / 让整个 match scrutinee 的 temporary
-                // 销毁，再 await 下游 `query_record`。避免任何 Ref 跨 await。
-                let extracted: Option<Option<Arc<SingleflightResult>>> = {
+                // 先把结果从 guard 抽出（clone 一份），block 结束时 guard 销毁，
+                // 之后才 await 别的——避免任何 Ref 跨 await。
+                let published: Option<Answer> = {
                     match rx.wait_for(|v| v.is_some()).await {
-                        Ok(guard) => Some(guard.clone()), // 立即 deep clone Option<Arc>
-                        Err(_closed) => None,             // sender 异常 drop
+                        Ok(guard) => guard.clone(),
+                        // leader 没发布就退出了（被取消或 panic）
+                        Err(_closed) => None,
                     }
-                    // ↑ block 结束：scrutinee + guard 全部 drop
                 };
-                match extracted {
-                    Some(Some(arc)) => match arc.as_ref() {
-                        Ok(records) => Ok(records.clone()),
-                        // leader 发布的是 Err 标记；用 neg_err 重建与 cache hit 路径
-                        // 完全一致的 Error 变体（DnsNoIpv4 / Other("no AAAA …")），
-                        // 不退化为 Error::Other(string)——保留对外错误变体语义。
-                        Err(()) => Err(neg_err(host, qtype)),
-                    },
-                    // predicate 保证 is_some()，理论不可能；兜底自查不死等。
-                    Some(None) => self.query_record(host, qtype).await,
-                    // leader sender 异常 drop（panic 等），未 send 任何值 → 自查兜底
-                    None => self.query_record(host, qtype).await,
+                match published {
+                    Some(answer) => answer,
+                    None => run().await,
                 }
             }
             Role::Leader(tx) => {
-                // RAII：无论 leader 正常完成，还是 future 在下面 `query_record().await`
-                // 处被取消（调用方 drop），都要把本 key 从 in_flight 移除——否则残留
-                // 一条 (host,qtype)→Receiver 模板，且后续同 key 请求会误判为 waiter 去
-                // 等一个永不再 send 的 channel（虽能因 sender drop 而兜底自查，但白等一轮）。
+                // RAII：无论 leader 正常完成，还是 future 在下面的 await 处被取消
+                // （调用方 drop），都要把本 key 从 in_flight 移除——否则残留一条
+                // Receiver 模板，后续同 key 请求会误判为 waiter 去等一个永不再
+                // send 的 channel（虽能因 sender drop 而兜底自查，但白等一轮）。
                 struct InFlightGuard<'a> {
                     map: &'a Mutex<HashMap<(String, u16), SingleflightSlot>>,
                     key: &'a (String, u16),
@@ -311,104 +440,149 @@ impl Resolver {
                 }
                 let _slot_guard = InFlightGuard {
                     map: &self.in_flight,
-                    key: &k,
+                    key: &key,
                 };
 
-                let result = self.query_record(host, qtype).await;
-                // 写入缓存：成功 → 正向；任何失败 → 负缓存
-                self.store_cache(host.to_owned(), qtype, result.as_ref().ok().cloned());
-                // 把可共享版本（Err 折叠为单位标记）广播给所有 waiter。
-                let shared: SingleflightResult = match &result {
-                    Ok(records) => Ok(records.clone()),
-                    Err(_) => Err(()),
-                };
+                let answer = run().await;
                 // send 失败仅当所有 Receiver 都 drop——in_flight map 还持有一份
                 // Receiver 模板（`_slot_guard` 在本函数返回时才 remove），所以 send 必然成功。
-                let _ = tx.send(Some(Arc::new(shared)));
-                // 移除自己由 `_slot_guard` 的 Drop 统一负责：正常路径在此函数返回时触发，
-                // 取消路径在 await 被 drop 时触发。tx 随后 drop；已 clone 出去的 waiter
-                // Receiver 不受影响（仍能读到最后一次值）。
-                result
+                let _ = tx.send(Some(answer.clone()));
+                answer
             }
         }
     }
 
-    /// 内部：查指定 qtype 的完整记录集。
-    async fn query_record(&self, host: &str, qtype: u16) -> Result<RecordSet> {
+    /// 本机 DNS 问不到时能不能改经隧道问。
+    ///
+    /// 只有这一个方向：`mode = "tunnel"` 是为了不让域名出现在本机 DNS 的查询
+    /// 里才选的，隧道里问不到也不会回头去问本机 DNS。
+    fn fallback_available(&self) -> bool {
         #[cfg(test)]
-        if let Some(m) = &self.mock {
-            return m.query(host, qtype).await;
+        if self.mock.is_some() {
+            return self.mock_fallback.is_some();
         }
-        match self.mode {
-            DnsMode::System => self.resolve_system(host, qtype).await,
-            DnsMode::Tunnel => self.resolve_tunnel(host, qtype).await,
+        self.fallback && self.mode == DnsMode::System && !self.servers.is_empty()
+    }
+
+    /// 内部：查指定 qtype 的完整记录集，不经过缓存。本机 DNS 问不到时改经隧道
+    /// 问（见模块文档）。
+    async fn query_record(&self, host: &str, qtype: u16) -> Answer {
+        let primary = match self.mode {
+            DnsMode::System => Source::System,
+            DnsMode::Tunnel => Source::Tunnel,
+        };
+        let answer = if self.fallback_available() {
+            let (answer, from_fallback) = hedged(
+                self.query_source(primary, host, qtype),
+                || self.query_source(Source::Tunnel, host, qtype),
+                FALLBACK_AFTER.min(self.timeout),
+            )
+            .await;
+            if from_fallback && !answer.is_failed() {
+                counter!(M_DNS_FALLBACK).increment(1);
+                debug!(
+                    host,
+                    qtype, "DNS answered through the tunnel instead of the system resolver"
+                );
+            }
+            answer
+        } else {
+            self.query_source(primary, host, qtype).await
+        };
+        match &answer {
+            Answer::Records(_) => {}
+            // 兼容：这个计数一直包括「没有这条记录」。
+            Answer::Empty => counter!(M_DNS_QUERY_FAIL).increment(1),
+            Answer::Failed => {
+                counter!(M_DNS_QUERY_FAIL).increment(1);
+                counter!(M_DNS_LOOKUP_FAILED).increment(1);
+            }
+        }
+        answer
+    }
+
+    async fn query_source(&self, source: Source, host: &str, qtype: u16) -> Answer {
+        #[cfg(test)]
+        if let Some(primary) = &self.mock {
+            let primary_source = match self.mode {
+                DnsMode::System => Source::System,
+                DnsMode::Tunnel => Source::Tunnel,
+            };
+            let mock = if source == primary_source {
+                primary
+            } else {
+                self.mock_fallback.as_ref().expect("fallback mock")
+            };
+            return mock.query(host, qtype).await;
+        }
+        match source {
+            Source::System => self.resolve_system(host, qtype).await,
+            Source::Tunnel => self.resolve_tunnel(host, qtype).await,
         }
     }
 
-    async fn resolve_system(&self, host: &str, qtype: u16) -> Result<RecordSet> {
-        // tokio::net::lookup_host 同时给 v4 + v6，按 qtype filter
-        let host_port = format!("{host}:0");
-        let fut = lookup_host(host_port);
-        let iter = tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| {
-                counter!(M_DNS_QUERY_FAIL).increment(1);
-                Error::other(format!("DNS 解析超时（system, qtype={qtype}）：{host}"))
-            })?
-            .map_err(|e| {
-                counter!(M_DNS_QUERY_FAIL).increment(1);
-                Error::Io(e)
-            })?;
-        let mut records = Vec::new();
-        for sa in iter {
-            let ip = match (qtype, sa) {
-                (QTYPE_A, SocketAddr::V4(v4)) => Some(IpAddr::V4(*v4.ip())),
-                (QTYPE_AAAA, SocketAddr::V6(v6)) => Some(IpAddr::V6(*v6.ip())),
-                _ => None,
-            };
-            if let Some(ip) = ip {
-                if !records.contains(&ip) {
-                    records.push(ip);
+    /// 本机解析器。`getaddrinfo` 一次把两种记录都查了，所以 A 和 AAAA 两边共用
+    /// 同一次调用，各取各的那一族。
+    async fn resolve_system(&self, host: &str, qtype: u16) -> Answer {
+        let both = self
+            .singleflight((host.to_owned(), QTYPE_BOTH), || {
+                system_lookup(host, self.timeout, self.fallback_available())
+            })
+            .await;
+        match both {
+            Answer::Records(all) => {
+                let wanted: Vec<IpAddr> = all
+                    .iter()
+                    .filter(|ip| match qtype {
+                        QTYPE_A => ip.is_ipv4(),
+                        _ => ip.is_ipv6(),
+                    })
+                    .copied()
+                    .collect();
+                if wanted.is_empty() {
+                    // 调用成功、只是没有这一族：名字存在，但没有这类记录。
+                    Answer::Empty
+                } else {
+                    Answer::Records(Arc::new(wanted))
                 }
             }
+            other => other,
         }
-        if !records.is_empty() {
-            return Ok(Arc::new(records));
-        }
-        counter!(M_DNS_QUERY_FAIL).increment(1);
-        Err(if qtype == QTYPE_A {
-            Error::DnsNoIpv4(host.to_owned())
-        } else {
-            Error::other(format!("no AAAA record for {host}"))
-        })
     }
 
-    async fn resolve_tunnel(&self, host: &str, qtype: u16) -> Result<RecordSet> {
-        for server in &self.servers {
-            let dest = match server {
-                SocketAddr::V4(v4) => SocketAddr::V4(*v4),
-                SocketAddr::V6(v6) => SocketAddr::V6(*v6),
-            };
-            match self.query_one(host, dest, qtype).await {
+    /// 经隧道问 `servers`（见 [`ask_staggered`]）。
+    async fn resolve_tunnel(&self, host: &str, qtype: u16) -> Answer {
+        ask_staggered(&self.servers, self.timeout, |server, wait| async move {
+            let result = self.query_one(host, server, qtype, wait).await;
+            match &result {
+                Ok(records) if records.is_empty() => {
+                    debug!(host, %server, qtype, "tunnel DNS: no such record");
+                }
                 Ok(records) => {
-                    debug!(host, count = records.len(), %dest, qtype, "tunnel DNS resolved");
-                    return Ok(records);
+                    debug!(host, count = records.len(), %server, qtype, "tunnel DNS resolved");
                 }
                 Err(e) => {
-                    warn!(host, %dest, qtype, error = %e, "tunnel DNS failed, trying next");
+                    debug!(host, %server, qtype, error = %e, "tunnel DNS query got no answer");
                 }
             }
-        }
-        counter!(M_DNS_QUERY_FAIL).increment(1);
-        Err(if qtype == QTYPE_A {
-            Error::DnsNoIpv4(host.to_owned())
-        } else {
-            Error::other(format!("no AAAA record for {host}"))
+            result
         })
+        .await
     }
 
-    async fn query_one(&self, host: &str, server: SocketAddr, qtype: u16) -> Result<RecordSet> {
-        let tunnel = self.tunnel.as_ref().ok_or(Error::TunnelNotReady)?;
+    /// 向一个服务器问一次。`Ok(空)` = 服务器明确回答没有这条记录。
+    async fn query_one(
+        &self,
+        host: &str,
+        server: SocketAddr,
+        qtype: u16,
+        wait: Duration,
+    ) -> Result<Vec<IpAddr>> {
+        let tunnel = self
+            .pool
+            .as_ref()
+            .ok_or(Error::TunnelNotReady)?
+            .dns_tunnel();
         let sock = if server.is_ipv6() {
             tunnel
                 .bind_udp_v6()?
@@ -420,7 +594,7 @@ impl Resolver {
         let query = build_dns_query(host, qtype, id)?;
         sock.send_to(&query, server).await?;
         let mut buf = vec![0u8; 1500];
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -437,35 +611,227 @@ impl Resolver {
                 debug!(%server, "ignoring DNS reply with unexpected transaction ID");
                 continue;
             }
-            return parse_dns_answers(&buf[..n], qtype, id).map(Arc::new);
+            return parse_dns_answers(&buf[..n], qtype, id);
         }
     }
 }
 
-/// 负缓存命中或错误路径的统一错误构造。
-fn neg_err(host: &str, qtype: u16) -> Error {
-    if qtype == QTYPE_A {
-        Error::DnsNoIpv4(host.to_owned())
-    } else {
-        Error::other(format!("no AAAA record for {host}"))
+/// 向 `servers` 发同一个查询，总共最多等 `timeout`。
+///
+/// 隧道里丢一个 UDP 包很平常。所以不是「问一个、等到超时、再问下一个」：第一次
+/// 发出去 [`TUNNEL_DNS_FIRST_RETRY`] 还没有回答，就向下一个服务器再发一次，
+/// **前面那次继续等着**，之后间隔加倍、最长 1 秒（默认 3 秒超时下是第 0、0.4、
+/// 1.2、2.2 秒各发一次）。哪一次先得到明确的回答就用哪一次的；某一次出了错（服务器报错、
+/// 隧道没有 IPv6 路由之类）而又没有别的在等，立刻发下一次。
+///
+/// `ask(server, wait)` 问一次：`Ok(空)` = 服务器明确回答没有这条记录。
+async fn ask_staggered<F, Fut>(servers: &[SocketAddr], timeout: Duration, mut ask: F) -> Answer
+where
+    F: FnMut(SocketAddr, Duration) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut waiting: Vec<Pin<Box<Fut>>> = Vec::new();
+    let mut sent = 0usize;
+    let mut next_send = tokio::time::Instant::now();
+    let mut gap = TUNNEL_DNS_FIRST_RETRY;
+    loop {
+        let may_send = !servers.is_empty() && sent < TUNNEL_DNS_MAX_TRIES && next_send < deadline;
+        if waiting.is_empty() && !may_send {
+            return Answer::Failed;
+        }
+        tokio::select! {
+            biased;
+            result = first_finished(&mut waiting), if !waiting.is_empty() => match result {
+                Ok(records) if records.is_empty() => return Answer::Empty,
+                Ok(records) => return Answer::Records(Arc::new(records)),
+                Err(_) => {
+                    if waiting.is_empty() {
+                        next_send = tokio::time::Instant::now();
+                    }
+                }
+            },
+            () = tokio::time::sleep_until(next_send), if may_send => {
+                let server = servers[sent % servers.len()];
+                let now = tokio::time::Instant::now();
+                waiting.push(Box::pin(ask(server, deadline.saturating_duration_since(now))));
+                sent += 1;
+                next_send = now + gap;
+                gap = (gap * 2).min(TUNNEL_DNS_MAX_GAP);
+            }
+            () = tokio::time::sleep_until(deadline) => return Answer::Failed,
+        }
     }
 }
 
-/// 把缓存/查询结果合并为 happy-eyeballs 顺序：v6 在前 → v4 在后。
-fn merge_dual(
-    v6: Option<RecordSet>,
-    v4: Option<RecordSet>,
-    port: u16,
-    host: &str,
-) -> Result<Vec<SocketAddr>> {
-    let v6 = v6.unwrap_or_else(|| Arc::new(Vec::new()));
-    let v4 = v4.unwrap_or_else(|| Arc::new(Vec::new()));
-    let mut out = Vec::with_capacity(v6.len() + v4.len());
-    let mut v6_iter = v6.iter().filter_map(|ip| match ip {
+/// `waiting` 里最先完成的那一个的结果；完成的那个从列表里拿掉。
+async fn first_finished<Fut: Future>(waiting: &mut Vec<Pin<Box<Fut>>>) -> Fut::Output {
+    std::future::poll_fn(|cx| {
+        for i in 0..waiting.len() {
+            if let Poll::Ready(output) = waiting[i].as_mut().poll(cx) {
+                drop(waiting.swap_remove(i));
+                return Poll::Ready(output);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// 调一次本机解析器，两种记录一起查。
+///
+/// `second_opinion`：有没有另一条路径可以求证。有的话，「可能是没有这个名字」
+/// （见 [`SystemError::Unclear`]）按没有得到回答处理，交给另一条路径下结论。
+async fn system_lookup(host: &str, timeout: Duration, second_opinion: bool) -> Answer {
+    let lookup = lookup_host(format!("{host}:0"));
+    match tokio::time::timeout(timeout, lookup).await {
+        Err(_elapsed) => {
+            debug!(host, ?timeout, "system DNS lookup timed out");
+            Answer::Failed
+        }
+        Ok(Err(e)) => match classify_system_error(&e) {
+            SystemError::NoSuchName => {
+                debug!(host, error = %e, "system DNS: no such name");
+                Answer::Empty
+            }
+            SystemError::Unclear if !second_opinion => {
+                debug!(host, error = %e, "system DNS: no such name (unconfirmed)");
+                Answer::Empty
+            }
+            SystemError::Unclear | SystemError::NoAnswer => {
+                debug!(host, error = %e, "system DNS lookup failed");
+                Answer::Failed
+            }
+        },
+        Ok(Ok(addrs)) => {
+            let mut records: Vec<IpAddr> = Vec::new();
+            for addr in addrs {
+                if !records.contains(&addr.ip()) {
+                    records.push(addr.ip());
+                }
+            }
+            if records.is_empty() {
+                Answer::Empty
+            } else {
+                Answer::Records(Arc::new(records))
+            }
+        }
+    }
+}
+
+/// 本机解析器报的错说明了什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemError {
+    /// 服务器明确回答了没有这个名字（或者没有地址记录）。
+    NoSuchName,
+    /// 报的是「没有这个名字」，但这个 libc 在别的情况下也这么报，信不得：
+    /// glibc 在 DNS 服务器**拒绝查询**（REFUSED）、查询发不出去时报的同样是
+    /// `Name or service not known`；macOS 几乎什么失败都报 `nodename nor
+    /// servname provided, or not known`。
+    Unclear,
+    /// 没有得到回答：超时、服务器报错。
+    NoAnswer,
+}
+
+/// `getaddrinfo` 的错误码到了这里只剩一段文字，各个 libc 的说法不一样。认不出
+/// 来的一律当作「没有得到回答」：代价只是多经后备路径问一次，由那边下结论。
+///
+/// musl（Linux 发布包）只在服务器回答 NXDOMAIN 时才报 `Name does not resolve`：
+/// 超时、SERVFAIL 是 `Try again`，REFUSED 的回答它直接忽略、等到超时。
+fn classify_system_error(error: &std::io::Error) -> SystemError {
+    // Windows：WSAHOST_NOT_FOUND / WSANO_DATA。
+    if matches!(error.raw_os_error(), Some(11001 | 11004)) && cfg!(windows) {
+        return SystemError::NoSuchName;
+    }
+    let text = error.to_string();
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    if says(&[
+        // musl
+        "Name does not resolve",
+        "Name has no usable address",
+        // glibc：至少有一个服务器回答了「名字存在，没有这类记录」
+        "No address associated with hostname",
+        // macOS / BSD
+        "No address associated with nodename",
+    ]) {
+        SystemError::NoSuchName
+    } else if says(&[
+        // glibc
+        "Name or service not known",
+        // macOS / BSD
+        "nodename nor servname provided, or not known",
+    ]) {
+        SystemError::Unclear
+    } else {
+        SystemError::NoAnswer
+    }
+}
+
+/// 先问 `primary`；它没问到、或者过了 `hedge_after` 还没回答，就同时问
+/// `secondary`。返回值的第二项：回答是不是来自 `secondary`。
+///
+/// - 谁先查到记录用谁的。
+/// - `primary` 明确回答「没有」就是结论。
+/// - `secondary` 先回答「没有」时还要等 `primary`：两边看到的可能不一样（只有
+///   本机 DNS 认识的内部域名），以配置里选的那一边为准；它也没问到才采用
+///   「没有」。
+/// - 两边都没问到才算失败。
+async fn hedged<P, S>(
+    primary: P,
+    secondary: impl FnOnce() -> S,
+    hedge_after: Duration,
+) -> (Answer, bool)
+where
+    P: Future<Output = Answer>,
+    S: Future<Output = Answer>,
+{
+    tokio::pin!(primary);
+    let primary_failed = tokio::select! {
+        biased;
+        answer = &mut primary => {
+            if !answer.is_failed() {
+                return (answer, false);
+            }
+            true
+        }
+        _ = tokio::time::sleep(hedge_after) => false,
+    };
+    let secondary = secondary();
+    if primary_failed {
+        return (secondary.await, true);
+    }
+    // 两边都在等：先到的明确回答胜出；先到的是失败就等另一边。
+    tokio::pin!(secondary);
+    tokio::select! {
+        answer = &mut primary => {
+            if answer.is_failed() {
+                (secondary.await, true)
+            } else {
+                (answer, false)
+            }
+        }
+        answer = &mut secondary => match answer {
+            Answer::Records(_) => (answer, true),
+            Answer::Failed => (primary.await, false),
+            Answer::Empty => match primary.await {
+                Answer::Failed => (Answer::Empty, true),
+                definite => (definite, false),
+            },
+        },
+    }
+}
+
+/// 把两族的查询结论合并为 happy-eyeballs 顺序：v6 在前 → v4 在后。
+fn merge_dual(v6: Answer, v4: Answer, port: u16, host: &str) -> Result<Resolved> {
+    let none = || Arc::new(Vec::new());
+    let v6_records = v6.records().cloned().unwrap_or_else(none);
+    let v4_records = v4.records().cloned().unwrap_or_else(none);
+    let mut out = Vec::with_capacity(v6_records.len() + v4_records.len());
+    let mut v6_iter = v6_records.iter().filter_map(|ip| match ip {
         IpAddr::V6(ip) => Some(*ip),
         IpAddr::V4(_) => None,
     });
-    let mut v4_iter = v4.iter().filter_map(|ip| match ip {
+    let mut v4_iter = v4_records.iter().filter_map(|ip| match ip {
         IpAddr::V4(ip) => Some(*ip),
         IpAddr::V6(_) => None,
     });
@@ -483,10 +849,19 @@ fn merge_dual(
         }
     }
     if out.is_empty() {
-        return Err(Error::DnsNoIpv4(host.to_owned()));
+        // 有一族没问到：不能说这个域名没有地址。
+        return Err(if v4.is_failed() || v6.is_failed() {
+            Error::DnsLookupFailed(host.to_owned())
+        } else {
+            Error::DnsNoIpv4(host.to_owned())
+        });
     }
     trace!(host, candidates = ?out, "dual resolve result");
-    Ok(out)
+    Ok(Resolved {
+        addrs: out,
+        v4_unknown: v4.is_failed(),
+        v6_unknown: v6.is_failed(),
+    })
 }
 
 // ── DNS wire format ─────────────────────────────────────────────────────────
@@ -522,6 +897,10 @@ fn build_dns_query(host: &str, qtype: u16, id: u16) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// 解析一个 DNS 应答里 `qtype` 类型的记录。
+///
+/// `Ok(空)`：服务器明确回答了没有——名字不存在（NXDOMAIN），或者存在但没有这类
+/// 记录。其余的问题（服务器报错、截断、格式不对）是 `Err`：没有得到回答。
 fn parse_dns_answers(reply: &[u8], qtype: u16, expected_id: u16) -> Result<Vec<IpAddr>> {
     if reply.len() < 12 {
         return Err(Error::other("DNS reply too short"));
@@ -538,14 +917,15 @@ fn parse_dns_answers(reply: &[u8], qtype: u16, expected_id: u16) -> Result<Vec<I
         return Err(Error::other("truncated DNS UDP response"));
     }
     let rcode = flags & 0x000f;
+    // 3 = NXDOMAIN：这个名字不存在，是一个明确的回答。
+    if rcode == 3 {
+        return Ok(Vec::new());
+    }
     if rcode != 0 {
         return Err(Error::other(format!("DNS response error rcode={rcode}")));
     }
     let qd = u16::from_be_bytes([reply[4], reply[5]]) as usize;
     let an = u16::from_be_bytes([reply[6], reply[7]]) as usize;
-    if an == 0 {
-        return Err(Error::other("DNS reply has no answer (NXDOMAIN or empty)"));
-    }
     let mut records = Vec::new();
     let mut off = 12;
     for _ in 0..qd {
@@ -598,13 +978,8 @@ fn parse_dns_answers(reply: &[u8], qtype: u16, expected_id: u16) -> Result<Vec<I
         }
         off = rdata_end;
     }
-    if records.is_empty() {
-        Err(Error::other(format!(
-            "DNS reply has no qtype={qtype} record"
-        )))
-    } else {
-        Ok(records)
-    }
+    // 没有这类记录（应答里一条都没有，或者只有 CNAME）：同样是明确的回答。
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -644,7 +1019,8 @@ fn skip_name(buf: &[u8], mut off: usize) -> Result<usize> {
 
 #[cfg(test)]
 impl Resolver {
-    /// 仅供测试：构造一个不依赖 Tunnel、走 mock backend 的 Resolver。
+    /// 仅供测试：构造一个不依赖 Tunnel、走 mock backend 的 Resolver。没有后备
+    /// 路径；查询失败缓存 `negative_ttl`，不沿用过期结果。
     pub(crate) fn new_for_test(
         cache_ttl: Duration,
         negative_ttl: Duration,
@@ -656,12 +1032,28 @@ impl Resolver {
             timeout: Duration::from_secs(1),
             cache_ttl,
             negative_ttl,
+            failure_ttl: negative_ttl,
+            stale_ttl: Duration::ZERO,
+            fallback: false,
             max_cache_entries: 4096,
-            tunnel: None,
+            pool: None,
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             mock: Some(mock),
+            mock_fallback: None,
         }
+    }
+
+    /// 仅供测试：主路径走 `primary`，后备路径走 `fallback`。
+    pub(crate) fn with_fallback_for_test(
+        primary: Arc<tests::MockBackend>,
+        fallback: Arc<tests::MockBackend>,
+    ) -> Self {
+        let mut resolver =
+            Self::new_for_test(Duration::from_secs(60), Duration::from_secs(5), primary);
+        resolver.fallback = true;
+        resolver.mock_fallback = Some(fallback);
+        resolver
     }
 }
 
@@ -701,16 +1093,24 @@ mod tests {
                 .insert((host.to_owned(), qtype), Ok(records));
         }
 
-        pub async fn query(&self, host: &str, qtype: u16) -> Result<RecordSet> {
+        /// 让这个 (host, qtype) 的查询失败（超时之类，不是「没有记录」）。
+        pub fn fail(&self, host: &str, qtype: u16) {
+            self.answers
+                .lock()
+                .insert((host.to_owned(), qtype), Err("injected failure".to_owned()));
+        }
+
+        /// 缺失的 (host, qtype) 是「服务器明确回答没有」；注入的 Err 是查询失败。
+        pub(super) async fn query(&self, host: &str, qtype: u16) -> Answer {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
             let ans = self.answers.lock().get(&(host.to_owned(), qtype)).cloned();
             match ans {
-                Some(Ok(records)) => Ok(Arc::new(records)),
-                Some(Err(msg)) => Err(Error::other(msg)),
-                None => Err(neg_err(host, qtype)),
+                Some(Ok(records)) => Answer::Records(Arc::new(records)),
+                Some(Err(_)) => Answer::Failed,
+                None => Answer::Empty,
             }
         }
     }
@@ -786,10 +1186,10 @@ mod tests {
             Resolver::new_for_test(Duration::from_secs(60), Duration::from_secs(5), mock);
         resolver.max_cache_entries = 2;
         for idx in 0..10 {
-            resolver.store_cache(
-                format!("{idx}.test"),
+            resolver.settle(
+                &format!("{idx}.test"),
                 QTYPE_A,
-                Some(Arc::new(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, idx))])),
+                Answer::Records(Arc::new(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, idx))])),
             );
         }
         assert_eq!(resolver.cache.lock().len(), 2);
@@ -995,5 +1395,547 @@ mod tests {
             parse_dns_answer(&r, QTYPE_AAAA).unwrap(),
             IpAddr::V6(Ipv6Addr::from(v6_octets))
         );
+    }
+
+    // ── v0.7.0：查询失败 ≠ 没有记录；后备路径；沿用过期结果 ────────────────
+
+    const V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+    const V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+
+    fn both_families(mock: &MockBackend, host: &str) {
+        mock.set(host, QTYPE_A, V4);
+        mock.set(host, QTYPE_AAAA, V6);
+    }
+
+    fn fail_both(mock: &MockBackend, host: &str) {
+        mock.fail(host, QTYPE_A);
+        mock.fail(host, QTYPE_AAAA);
+    }
+
+    fn calls(mock: &MockBackend) -> usize {
+        mock.call_count.load(Ordering::SeqCst)
+    }
+
+    /// 现场的问题：本机 DNS 超时一次，同一个域名接下来 5 秒的请求全部直接失败。
+    /// 查询失败只按 `failure_ttl` 缓存，过了就重新查；错误也要说清是没问到，
+    /// 而不是「这个域名没有地址」。
+    #[tokio::test]
+    async fn a_failed_lookup_is_retried_after_failure_ttl_not_negative_ttl() {
+        let mock = MockBackend::new(Duration::ZERO);
+        fail_both(&mock, "flaky.test");
+        let mut resolver = Resolver::new_for_test(
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        resolver.failure_ttl = Duration::from_millis(40);
+
+        let err = resolver.resolve("flaky.test", 443).await.unwrap_err();
+        assert!(matches!(err, Error::DnsLookupFailed(_)), "{err}");
+        assert_eq!(calls(&mock), 2);
+
+        // 解析器恢复了。failure_ttl 之内还不重查……
+        both_families(&mock, "flaky.test");
+        assert!(resolver.resolve("flaky.test", 443).await.is_err());
+        assert_eq!(calls(&mock), 2);
+        // ……过了就重查，不用等 negative_ttl 的 5 秒。
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let resolved = resolver.resolve("flaky.test", 443).await.unwrap();
+        assert_eq!(resolved.addrs.len(), 2);
+        assert_eq!(calls(&mock), 4);
+    }
+
+    /// `failure_ttl = 0s`：失败一点都不缓存。
+    #[tokio::test]
+    async fn failures_are_not_cached_when_failure_ttl_is_zero() {
+        let mock = MockBackend::new(Duration::ZERO);
+        fail_both(&mock, "flaky.test");
+        let mut resolver = Resolver::new_for_test(
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        resolver.failure_ttl = Duration::ZERO;
+        assert!(resolver.resolve("flaky.test", 443).await.is_err());
+        both_families(&mock, "flaky.test");
+        assert!(resolver.resolve("flaky.test", 443).await.is_ok());
+    }
+
+    /// 服务器明确回答「没有这个域名」仍然按 negative_ttl 缓存，错误类型也不变。
+    #[tokio::test]
+    async fn a_missing_name_is_still_cached_for_negative_ttl() {
+        let mock = MockBackend::new(Duration::ZERO);
+        let mut resolver = Resolver::new_for_test(
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        resolver.failure_ttl = Duration::ZERO;
+        let err = resolver.resolve("nope.invalid", 443).await.unwrap_err();
+        assert!(matches!(err, Error::DnsNoIpv4(_)), "{err}");
+        assert!(resolver.resolve("nope.invalid", 443).await.is_err());
+        assert_eq!(calls(&mock), 2, "第二次直接用缓存");
+    }
+
+    /// 主路径（本机 DNS）问不到：改问后备路径（经隧道），请求照常成功。
+    #[tokio::test]
+    async fn the_fallback_path_answers_when_the_primary_fails() {
+        let primary = MockBackend::new(Duration::ZERO);
+        let fallback = MockBackend::new(Duration::ZERO);
+        fail_both(&primary, "www.google.com");
+        both_families(&fallback, "www.google.com");
+        let resolver = Resolver::with_fallback_for_test(primary.clone(), fallback.clone());
+
+        let resolved = resolver.resolve("www.google.com", 443).await.unwrap();
+        assert_eq!(
+            resolved.addrs,
+            vec![SocketAddr::new(V6, 443), SocketAddr::new(V4, 443)]
+        );
+        assert!(!resolved.v4_unknown && !resolved.v6_unknown);
+        assert_eq!((calls(&primary), calls(&fallback)), (2, 2));
+
+        // 结果进了缓存：之后的请求两边都不问。
+        resolver.resolve("www.google.com", 443).await.unwrap();
+        assert_eq!((calls(&primary), calls(&fallback)), (2, 2));
+    }
+
+    /// 主路径明确回答「没有这个域名」：这是一个回答，不去问后备路径（本机用 DNS
+    /// 做屏蔽的不会被绕过）。
+    #[tokio::test]
+    async fn the_fallback_path_is_not_asked_about_a_name_the_primary_denies() {
+        let primary = MockBackend::new(Duration::ZERO);
+        let fallback = MockBackend::new(Duration::ZERO);
+        both_families(&fallback, "blocked.test");
+        let resolver = Resolver::with_fallback_for_test(primary.clone(), fallback.clone());
+
+        let err = resolver.resolve("blocked.test", 443).await.unwrap_err();
+        assert!(matches!(err, Error::DnsNoIpv4(_)), "{err}");
+        assert_eq!(calls(&fallback), 0);
+    }
+
+    /// 两条路径都问不到才失败。
+    #[tokio::test]
+    async fn the_lookup_fails_only_when_both_paths_fail() {
+        let primary = MockBackend::new(Duration::ZERO);
+        let fallback = MockBackend::new(Duration::ZERO);
+        fail_both(&primary, "down.test");
+        fail_both(&fallback, "down.test");
+        let resolver = Resolver::with_fallback_for_test(primary, fallback);
+        let err = resolver.resolve("down.test", 443).await.unwrap_err();
+        assert!(matches!(err, Error::DnsLookupFailed(_)), "{err}");
+    }
+
+    /// 主路径迟迟不回答（本机 DNS 卡住）：1 秒后同时去问后备路径，不必等满
+    /// 整个超时。
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_primary_is_hedged_after_one_second() {
+        let primary = MockBackend::new(Duration::from_secs(30));
+        let fallback = MockBackend::new(Duration::from_millis(50));
+        both_families(&primary, "slow.test");
+        fallback.set(
+            "slow.test",
+            QTYPE_A,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        );
+        fallback.set("slow.test", QTYPE_AAAA, V6);
+        let mut resolver = Resolver::with_fallback_for_test(primary, fallback);
+        resolver.timeout = Duration::from_secs(3);
+
+        let started = tokio::time::Instant::now();
+        let resolved = resolver.resolve("slow.test", 443).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(1050));
+        assert!(
+            resolved
+                .addrs
+                .contains(&"198.51.100.1:443".parse().unwrap()),
+            "用的是后备路径的回答：{resolved:?}"
+        );
+    }
+
+    /// 主路径在 1 秒内回答了：后备路径一次都不问。
+    #[tokio::test(start_paused = true)]
+    async fn a_primary_that_answers_in_time_is_not_hedged() {
+        let primary = MockBackend::new(Duration::from_millis(400));
+        let fallback = MockBackend::new(Duration::ZERO);
+        both_families(&primary, "fine.test");
+        both_families(&fallback, "fine.test");
+        let resolver = Resolver::with_fallback_for_test(primary, fallback.clone());
+        resolver.resolve("fine.test", 443).await.unwrap();
+        assert_eq!(calls(&fallback), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_takes_the_first_definite_answer() {
+        let records = || Answer::Records(Arc::new(vec![V4]));
+        let after = |delay: u64, answer: Answer| async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            answer
+        };
+        let hedge = Duration::from_secs(1);
+
+        // 主路径很快失败：马上问后备，不等 1 秒。
+        let started = tokio::time::Instant::now();
+        let (answer, from_fallback) =
+            hedged(after(10, Answer::Failed), || after(20, records()), hedge).await;
+        assert!(answer.records().is_some() && from_fallback);
+        assert_eq!(started.elapsed(), Duration::from_millis(30));
+
+        // 两边都在等时后备先失败：继续等主路径。
+        let (answer, from_fallback) =
+            hedged(after(1500, records()), || after(100, Answer::Failed), hedge).await;
+        assert!(answer.records().is_some() && !from_fallback);
+
+        // 主路径明确回答没有：就是结论。
+        let (answer, from_fallback) =
+            hedged(after(10, Answer::Empty), || after(0, records()), hedge).await;
+        assert!(matches!(answer, Answer::Empty) && !from_fallback);
+
+        // 后备先回答「没有」，主路径稍后查到了记录：以主路径为准。
+        let (answer, from_fallback) =
+            hedged(after(1500, records()), || after(10, Answer::Empty), hedge).await;
+        assert!(answer.records().is_some() && !from_fallback);
+        // 主路径最后也没问到：采用后备的「没有」。
+        let (answer, from_fallback) = hedged(
+            after(1500, Answer::Failed),
+            || after(10, Answer::Empty),
+            hedge,
+        )
+        .await;
+        assert!(matches!(answer, Answer::Empty) && from_fallback);
+
+        // 两边都失败。
+        let (answer, _) = hedged(
+            after(10, Answer::Failed),
+            || after(10, Answer::Failed),
+            hedge,
+        )
+        .await;
+        assert!(answer.is_failed());
+    }
+
+    /// 缓存过期之后解析器出了问题：继续用刚过期的那份地址，而且这期间不是每个
+    /// 请求都去重查。
+    #[tokio::test]
+    async fn an_expired_answer_is_reused_while_lookups_fail() {
+        let mock = MockBackend::new(Duration::ZERO);
+        both_families(&mock, "www.google.com");
+        let mut resolver = Resolver::new_for_test(
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        resolver.failure_ttl = Duration::from_secs(1);
+        resolver.stale_ttl = Duration::from_secs(60);
+
+        let fresh = resolver.resolve("www.google.com", 443).await.unwrap();
+        assert_eq!(calls(&mock), 2);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fail_both(&mock, "www.google.com");
+        let stale = resolver.resolve("www.google.com", 443).await.unwrap();
+        assert_eq!(stale.addrs, fresh.addrs);
+        assert!(!stale.v4_unknown && !stale.v6_unknown);
+        assert_eq!(calls(&mock), 4, "先重查过，失败了才用过期的");
+
+        resolver.resolve("www.google.com", 443).await.unwrap();
+        assert_eq!(calls(&mock), 4, "接下来 1 秒内不再重查");
+
+        // 解析器恢复之后换回新的结果。
+        mock.set(
+            "www.google.com",
+            QTYPE_A,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+        );
+        mock.set("www.google.com", QTYPE_AAAA, V6);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let renewed = resolver.resolve("www.google.com", 443).await.unwrap();
+        assert!(renewed.addrs.contains(&"203.0.113.9:443".parse().unwrap()));
+    }
+
+    /// 过期太久（超过 stale_ttl）的结果不再用。
+    #[tokio::test]
+    async fn an_answer_older_than_stale_ttl_is_not_reused() {
+        let mock = MockBackend::new(Duration::ZERO);
+        both_families(&mock, "old.test");
+        let mut resolver = Resolver::new_for_test(
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        resolver.stale_ttl = Duration::from_millis(30);
+        resolver.resolve("old.test", 443).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fail_both(&mock, "old.test");
+        let err = resolver.resolve("old.test", 443).await.unwrap_err();
+        assert!(matches!(err, Error::DnsLookupFailed(_)), "{err}");
+    }
+
+    /// 只有一族没问到：地址照给，但要告诉调用方那一族是「不知道」而不是「没有」。
+    #[tokio::test]
+    async fn a_family_that_was_not_answered_is_reported_as_unknown() {
+        let mock = MockBackend::new(Duration::ZERO);
+        mock.set("half.test", QTYPE_A, V4);
+        mock.fail("half.test", QTYPE_AAAA);
+        let resolver = Resolver::new_for_test(
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            mock.clone(),
+        );
+        let resolved = resolver.resolve("half.test", 443).await.unwrap();
+        assert_eq!(resolved.addrs, vec![SocketAddr::new(V4, 443)]);
+        assert!(resolved.v6_unknown);
+        assert!(!resolved.v4_unknown);
+
+        // 明确没有 AAAA 的域名不算「不知道」。
+        mock.set("v4only.test", QTYPE_A, V4);
+        let resolved = resolver.resolve("v4only.test", 443).await.unwrap();
+        assert!(!resolved.v6_unknown);
+    }
+
+    fn reply(flags: u16, answers: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut r = vec![];
+        r.extend_from_slice(&0x1234u16.to_be_bytes());
+        r.extend_from_slice(&flags.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes()); // qd
+        r.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // an
+        r.extend_from_slice(&0u16.to_be_bytes());
+        r.extend_from_slice(&0u16.to_be_bytes());
+        r.push(7);
+        r.extend_from_slice(b"example");
+        r.push(3);
+        r.extend_from_slice(b"com");
+        r.push(0);
+        r.extend_from_slice(&QTYPE_A.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes());
+        for (rtype, rdata) in answers {
+            r.extend_from_slice(&[0xc0, 0x0c]);
+            r.extend_from_slice(&rtype.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&60u32.to_be_bytes());
+            r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            r.extend_from_slice(rdata);
+        }
+        r
+    }
+
+    /// 应答里哪些是「明确没有」（Ok 空），哪些是「没有得到回答」（Err）。
+    #[test]
+    fn replies_are_split_into_no_record_and_no_answer() {
+        // NXDOMAIN：名字不存在。
+        assert!(parse_dns_answers(&reply(0x8183, &[]), QTYPE_A, 0x1234)
+            .unwrap()
+            .is_empty());
+        // NOERROR 但没有记录：名字存在，没有这类记录。
+        assert!(parse_dns_answers(&reply(0x8180, &[]), QTYPE_A, 0x1234)
+            .unwrap()
+            .is_empty());
+        // 只有 CNAME（类型 5），没有 A。
+        let cname: &[u8] = &[0xc0, 0x0c];
+        assert!(
+            parse_dns_answers(&reply(0x8180, &[(5, cname)]), QTYPE_A, 0x1234)
+                .unwrap()
+                .is_empty()
+        );
+        // SERVFAIL / REFUSED：服务器没能回答。
+        assert!(parse_dns_answers(&reply(0x8182, &[]), QTYPE_A, 0x1234).is_err());
+        assert!(parse_dns_answers(&reply(0x8185, &[]), QTYPE_A, 0x1234).is_err());
+        // 截断。
+        assert!(parse_dns_answers(&reply(0x8380, &[]), QTYPE_A, 0x1234).is_err());
+        // 正常的 A 记录。
+        let a: &[u8] = &[1, 2, 3, 4];
+        assert_eq!(
+            parse_dns_answers(&reply(0x8180, &[(QTYPE_A, a)]), QTYPE_A, 0x1234).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+        );
+    }
+
+    #[test]
+    fn system_resolver_errors_are_classified() {
+        let classify = |text: &str| {
+            classify_system_error(&std::io::Error::other(format!(
+                "failed to lookup address information: {text}"
+            )))
+        };
+        // 明确没有：musl 的 NXDOMAIN，各家的「名字存在但没有地址」。
+        for text in [
+            "Name does not resolve",
+            "Name has no usable address",
+            "No address associated with hostname",
+            "No address associated with nodename",
+        ] {
+            assert_eq!(classify(text), SystemError::NoSuchName, "{text}");
+        }
+        // 说是没有，但 glibc / macOS 在服务器拒绝查询时也这么说。
+        for text in [
+            "Name or service not known",
+            "nodename nor servname provided, or not known",
+        ] {
+            assert_eq!(classify(text), SystemError::Unclear, "{text}");
+        }
+        // 没有得到回答：超时、服务器报错。这些要去问后备路径。
+        for text in [
+            "Try again",
+            "Temporary failure in name resolution",
+            "Non-recoverable error",
+            "System error",
+        ] {
+            assert_eq!(classify(text), SystemError::NoAnswer, "{text}");
+        }
+    }
+
+    /// 本机解析器：A 和 AAAA 两边共用一次 `getaddrinfo`，各取各的那一族。
+    #[tokio::test]
+    async fn the_system_resolver_is_called_once_for_both_families() {
+        let resolver = Resolver {
+            mock: None,
+            ..Resolver::new_for_test(
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+                MockBackend::new(Duration::ZERO),
+            )
+        };
+        let resolved = resolver
+            .resolve("localhost", 80)
+            .await
+            .expect("localhost resolves on every platform");
+        assert!(resolved.addrs.iter().all(|addr| addr.ip().is_loopback()));
+        assert!(!resolved.v4_unknown && !resolved.v6_unknown);
+        // 两种记录的查询都结束了，共用的那一次调用也不再登记在案。
+        assert!(resolver.in_flight.lock().is_empty());
+    }
+
+    fn dns_servers() -> Vec<SocketAddr> {
+        vec!["1.1.1.1:53".parse().unwrap(), "1.0.0.1:53".parse().unwrap()]
+    }
+
+    /// 记下每一次是什么时候、向谁发的。
+    type SentLog = Arc<Mutex<Vec<(Duration, SocketAddr)>>>;
+
+    fn record_send(log: &SentLog, started: tokio::time::Instant, server: SocketAddr) -> usize {
+        let mut log = log.lock();
+        log.push((started.elapsed(), server));
+        log.len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_tunnel_query_is_asked_again_without_waiting_for_the_timeout() {
+        let servers = dns_servers();
+        let log = SentLog::default();
+        let started = tokio::time::Instant::now();
+        let answer = ask_staggered(&servers, Duration::from_secs(5), |server, wait| {
+            let nth = record_send(&log, started, server);
+            async move {
+                if nth == 1 {
+                    // 第一次的包丢了：一直等到超时。
+                    tokio::time::sleep(wait).await;
+                    return Err(Error::other("timed out"));
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))])
+            }
+        })
+        .await;
+        assert!(matches!(answer, Answer::Records(_)));
+        // 0.4 秒后向第二个服务器再发，30 毫秒后拿到回答，不是等满 5 秒。
+        assert_eq!(started.elapsed(), Duration::from_millis(430));
+        assert_eq!(
+            *log.lock(),
+            vec![
+                (Duration::ZERO, servers[0]),
+                (Duration::from_millis(400), servers[1]),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_to_the_first_tunnel_query_still_counts() {
+        let servers = dns_servers();
+        let log = SentLog::default();
+        let started = tokio::time::Instant::now();
+        let answer = ask_staggered(&servers, Duration::from_secs(5), |server, wait| {
+            let nth = record_send(&log, started, server);
+            async move {
+                if nth == 1 {
+                    // 慢，但会回答：再发一次不等于放弃这一次。
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    return Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);
+                }
+                tokio::time::sleep(wait).await;
+                Err(Error::other("timed out"))
+            }
+        })
+        .await;
+        assert!(matches!(answer, Answer::Records(_)));
+        assert_eq!(started.elapsed(), Duration::from_millis(600));
+        assert_eq!(log.lock().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tunnel_queries_that_never_answer_fail_at_the_timeout() {
+        let servers = dns_servers();
+        let log = SentLog::default();
+        let started = tokio::time::Instant::now();
+        let answer = ask_staggered(&servers, Duration::from_secs(5), |server, wait| {
+            record_send(&log, started, server);
+            async move {
+                tokio::time::sleep(wait).await;
+                Err(Error::other("timed out"))
+            }
+        })
+        .await;
+        assert!(answer.is_failed());
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        // 间隔加倍到 1 秒为止，两个服务器轮着问。
+        assert_eq!(
+            *log.lock(),
+            vec![
+                (Duration::ZERO, servers[0]),
+                (Duration::from_millis(400), servers[1]),
+                (Duration::from_millis(1200), servers[0]),
+                (Duration::from_millis(2200), servers[1]),
+                (Duration::from_millis(3200), servers[0]),
+                (Duration::from_millis(4200), servers[1]),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_query_that_errors_at_once_moves_on_at_once() {
+        let servers = dns_servers();
+        let log = SentLog::default();
+        let started = tokio::time::Instant::now();
+        let answer = ask_staggered(&servers, Duration::from_secs(5), |server, _wait| {
+            let nth = record_send(&log, started, server);
+            async move {
+                if nth == 1 {
+                    // 例如服务器回了 SERVFAIL。
+                    return Err(Error::other("server failure"));
+                }
+                Ok(Vec::new())
+            }
+        })
+        .await;
+        // 第二个服务器明确回答「没有这条记录」。
+        assert!(matches!(answer, Answer::Empty));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // 每一次都立刻出错（比如隧道都还没就绪）：有限次之后失败，不空转。
+        let log = SentLog::default();
+        let started = tokio::time::Instant::now();
+        let answer = ask_staggered(&servers, Duration::from_secs(5), |server, _wait| {
+            record_send(&log, started, server);
+            async move { Err(Error::TunnelNotReady) }
+        })
+        .await;
+        assert!(answer.is_failed());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(log.lock().len(), TUNNEL_DNS_MAX_TRIES);
+
+        // 没有服务器可问。
+        let answer = ask_staggered(&[], Duration::from_secs(5), |_server, _wait| async move {
+            Ok(Vec::new())
+        })
+        .await;
+        assert!(answer.is_failed());
     }
 }

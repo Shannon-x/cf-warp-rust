@@ -37,27 +37,62 @@
 //!
 //! 选定 IPv6 之后，只有 IPv4 地址的网站（这样的网站很多）默认仍然走 IPv4，
 //! 否则它们会全部打不开。`[egress] strict_family = true` 时改为直接拒绝。
+//!
+//! # 两族都用时先拨哪一族（v0.7.0）
+//!
+//! 两族都用（`dual`，或者 `auto` 认为两族一样好）时，此前每个请求都是 Happy
+//! Eyeballs：IPv6 先发，200ms 没连上就并行发 IPv4。握手稍慢一点，一个请求就在
+//! 隧道里开出两条新连接——而隧道丢握手包的时候所有握手都慢，新建连接的数量
+//! 正好在最不该多的时候翻倍。
+//!
+//! 现在每条隧道记住最近哪一族拨得通（[`DialMemory`]）：先只拨那一族，它明确
+//! 失败了、或者过了 `[limits] family_fallback_delay`（默认 2 秒）还没连上，才拨
+//! 另一族。一开始先拨 IPv6，和原来的优先顺序一样；先拨的那一族最近的成功率
+//! 明显低于另一族（或者自己已经不到一半、而另一族还没有数据）时换过来，换了
+//! 之后至少保持一分钟。只统计两族地址都有的目标，两族面对的是同一批目标，
+//! 成功率才有可比性。
+//!
+//! # 多条隧道（v0.7.0）
+//!
+//! 每条隧道是不同的账号、不同的出口 IP，所以每条隧道有自己的一个
+//! [`FamilySelector`]：各自按自己的检测结果选地址族，各自记自己的拨号成功率。
 
-use crate::config::{EgressConfig, FamilyMode};
+use crate::config::FamilyMode;
 use crate::error::{Error, Result};
 use crate::reputation::{ExitCheck, Verdict};
 use metrics::gauge;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::info;
 
-/// 某一族当前是否用来承载「两族地址都有」的目标，带 `family` 标签
+/// 某一族当前是否用来承载「两族地址都有」的目标，带 `tunnel` 和 `family` 标签
 /// （`ipv4` / `ipv6`）：1 = 在用，0 = 不用。
 pub const M_EGRESS_FAMILY_ACTIVE: &str = "warp_rust_egress_family_active";
-/// 最近一次探测对每一族出口的判定，带 `family` 标签：0 = 正常，1 = 被拦截，
-/// 2 = 被当成中国大陆 IP，-1 = 不知道。
+/// 最近一次探测对每一族出口的判定，带 `tunnel` 和 `family` 标签：0 = 正常，
+/// 1 = 被拦截，2 = 被当成中国大陆 IP，-1 = 不知道。
 pub const M_REPUTATION_FAMILY_STATUS: &str = "warp_rust_reputation_family_status";
+
+/// 两族都用时先拨哪一族，带 `tunnel` 和 `family` 标签：1 = 先拨这一族。
+pub const M_EGRESS_FAMILY_FIRST: &str = "warp_rust_egress_family_first";
 
 /// 某一族连续这么多轮探不出结论，就不再相信之前对它的印象。
 pub const FORGET_AFTER_MISSES: u32 = 3;
+
+/// 每一族记最近这么多次拨号的结果。
+const MEMORY_WINDOW: u8 = 32;
+/// 一族至少有这么多次结果，才拿它的成功率做判断。
+const MEMORY_MIN_SAMPLES: u8 = 8;
+/// 一族这么久没有新的结果，之前记的就作废。
+const MEMORY_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// 另一族的成功率比先拨的那一族高出这么多才换。
+const MEMORY_SWITCH_MARGIN: f64 = 0.25;
+/// 另一族还没有数据时，先拨的那一族成功率低到这个数就换过去试试。
+const MEMORY_BAD_RATE: f64 = 0.5;
+/// 换了之后至少保持这么久，不来回摆。
+const MEMORY_HOLD: Duration = Duration::from_secs(60);
 
 /// `auto` 模式下，启动后第一次检测出结果之前，新连接最多等这么久。
 ///
@@ -97,6 +132,181 @@ impl Family {
         match self {
             Self::V4 => "ipv4",
             Self::V6 => "ipv6",
+        }
+    }
+
+    /// 另一族。
+    pub fn other(self) -> Self {
+        match self {
+            Self::V4 => Self::V6,
+            Self::V6 => Self::V4,
+        }
+    }
+
+    fn encode(self) -> u8 {
+        match self {
+            Self::V4 => 4,
+            Self::V6 => 6,
+        }
+    }
+
+    fn decode(raw: u8) -> Self {
+        match raw {
+            4 => Self::V4,
+            _ => Self::V6,
+        }
+    }
+}
+
+/// 一次拨号要试的地址，分成先后两组。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialPlan {
+    /// 先拨的地址。
+    pub first: Vec<SocketAddr>,
+    /// 另一族的地址：先拨的那一族明确失败、或者迟迟连不上之后才拨。只有两族
+    /// 都用、而且目标两族的地址都有时才非空。
+    pub fallback: Vec<SocketAddr>,
+}
+
+impl DialPlan {
+    /// 只有一组、没有后备的计划。
+    pub fn single(first: Vec<SocketAddr>) -> Self {
+        Self {
+            first,
+            fallback: Vec::new(),
+        }
+    }
+
+    /// 这一次拨号是否在两族之间做了取舍；是的话，先拨的是哪一族。
+    pub fn choice(&self) -> Option<Family> {
+        if self.fallback.is_empty() {
+            None
+        } else {
+            self.first.first().map(Family::of)
+        }
+    }
+
+    /// 去掉重复的地址，再把总数截到 `max`。有后备组时至少给它留一个名额。
+    pub fn dedup_and_truncate(&mut self, max: usize) {
+        let mut seen = std::collections::HashSet::new();
+        self.first.retain(|addr| seen.insert(*addr));
+        self.fallback.retain(|addr| seen.insert(*addr));
+        let max = max.max(1);
+        let reserved = usize::from(!self.fallback.is_empty() && max > 1);
+        self.first.truncate(max - reserved);
+        self.fallback.truncate(max - self.first.len());
+    }
+
+    /// 全部地址，先拨的在前。
+    #[cfg(test)]
+    pub fn into_ordered(self) -> Vec<SocketAddr> {
+        let mut all = self.first;
+        all.extend(self.fallback);
+        all
+    }
+}
+
+/// 一次「两族之间做了取舍」的拨号的结果，用来更新 [`DialMemory`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialOutcome {
+    /// 先拨的是哪一族。
+    pub first: Family,
+    /// 最后连上的是哪一族；整个请求失败时为 `None`。
+    pub winner: Option<Family>,
+    /// 另一族有没有被拨过。
+    pub fallback_tried: bool,
+    /// 另一族有没有拨号明确失败（出错，而不是因为别人先连上而被取消）。
+    pub fallback_failed: bool,
+}
+
+/// 一族最近若干次拨号的成败。
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    /// 最近的结果，最低位是最新一次，1 = 连上了。
+    bits: u32,
+    /// `bits` 里有多少位有效。
+    len: u8,
+    last: Option<Instant>,
+}
+
+impl Tally {
+    fn is_stale(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|last| now.saturating_duration_since(last) > MEMORY_STALE_AFTER)
+    }
+
+    fn push(&mut self, ok: bool, now: Instant) {
+        if self.is_stale(now) {
+            *self = Self::default();
+        }
+        self.bits = (self.bits << 1) | u32::from(ok);
+        self.len = (self.len + 1).min(MEMORY_WINDOW);
+        self.last = Some(now);
+    }
+
+    /// 成功率；结果太少或者太旧时为 `None`。
+    fn success_rate(&self, now: Instant) -> Option<f64> {
+        if self.len < MEMORY_MIN_SAMPLES || self.is_stale(now) {
+            return None;
+        }
+        let mask = u32::MAX >> (u32::from(MEMORY_WINDOW) - u32::from(self.len));
+        Some(f64::from((self.bits & mask).count_ones()) / f64::from(self.len))
+    }
+}
+
+/// 一条隧道上两族各自最近的拨号成败。
+#[derive(Debug, Default)]
+struct DialMemory {
+    v4: Tally,
+    v6: Tally,
+    /// 上一次换过先拨的那一族之后，在这个时刻之前不再换。
+    hold_until: Option<Instant>,
+}
+
+impl DialMemory {
+    fn tally(&mut self, family: Family) -> &mut Tally {
+        match family {
+            Family::V4 => &mut self.v4,
+            Family::V6 => &mut self.v6,
+        }
+    }
+
+    fn record(&mut self, outcome: DialOutcome, now: Instant) {
+        let other = outcome.first.other();
+        match outcome.winner {
+            Some(winner) if winner == outcome.first => {
+                self.tally(outcome.first).push(true, now);
+                if outcome.fallback_failed {
+                    self.tally(other).push(false, now);
+                }
+            }
+            Some(_) => {
+                // 另一族连上了：先拨的那一族要么失败了，要么迟迟没连上。
+                self.tally(other).push(true, now);
+                self.tally(outcome.first).push(false, now);
+            }
+            None => {
+                self.tally(outcome.first).push(false, now);
+                if outcome.fallback_tried {
+                    self.tally(other).push(false, now);
+                }
+            }
+        }
+    }
+
+    /// 现在先拨 `first`；该不该换成另一族。
+    fn should_switch(&self, first: Family, now: Instant) -> bool {
+        if self.hold_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let (current, other) = match first {
+            Family::V4 => (&self.v4, &self.v6),
+            Family::V6 => (&self.v6, &self.v4),
+        };
+        match (current.success_rate(now), other.success_rate(now)) {
+            (Some(current), Some(other)) => other - current >= MEMORY_SWITCH_MARGIN,
+            (Some(current), None) => current <= MEMORY_BAD_RATE,
+            _ => false,
         }
     }
 }
@@ -296,10 +506,15 @@ pub struct Observation {
 /// supervisor 写（[`FamilySelector::observe`] / [`FamilySelector::adopt`]）。
 #[derive(Debug)]
 pub struct FamilySelector {
+    /// 所属隧道的编号，写进指标标签和日志。
+    tunnel: String,
     mode: FamilyMode,
     strict: bool,
     policy: AtomicU8,
     memory: Mutex<Memory>,
+    /// 两族都用时先拨哪一族（[`Family::encode`]）。
+    first_choice: AtomicU8,
+    dials: Mutex<DialMemory>,
     /// 第一次选择是否已经做出（或者根本不需要等、已经等够了）。
     settled: watch::Sender<bool>,
     /// 第一条连接是什么时候开始等第一次选择的。
@@ -307,24 +522,42 @@ pub struct FamilySelector {
 }
 
 impl FamilySelector {
+    /// 仅供测试：第 0 条隧道的选择器，地址族按 `[egress] family`。
+    #[cfg(test)]
+    pub fn new(cfg: &crate::config::EgressConfig, detection_enabled: bool) -> Self {
+        Self::for_tunnel(0, cfg.family, cfg.strict_family, detection_enabled)
+    }
+
+    /// 第 `tunnel` 条隧道的选择器，按 `mode` 选地址族。
+    ///
     /// `detection_enabled`：信誉监测是否开启。`auto` 没有检测结果可依，等同于
     /// `dual`，也就不需要让新连接等第一次检测。
-    pub fn new(cfg: &EgressConfig, detection_enabled: bool) -> Self {
-        let policy = match cfg.family {
+    pub fn for_tunnel(
+        tunnel: usize,
+        mode: FamilyMode,
+        strict: bool,
+        detection_enabled: bool,
+    ) -> Self {
+        let policy = match mode {
             FamilyMode::Auto | FamilyMode::Dual => FamilyPolicy::Dual,
             FamilyMode::Ipv4 => FamilyPolicy::Only(Family::V4),
             FamilyMode::Ipv6 => FamilyPolicy::Only(Family::V6),
         };
-        let waits_for_detection = cfg.family == FamilyMode::Auto && detection_enabled;
+        let waits_for_detection = mode == FamilyMode::Auto && detection_enabled;
         let selector = Self {
-            mode: cfg.family,
-            strict: cfg.strict_family,
+            tunnel: tunnel.to_string(),
+            mode,
+            strict,
             policy: AtomicU8::new(policy.encode()),
             memory: Mutex::new(Memory::default()),
+            // 一开始先拨 IPv6，和 v0.6.0 及之前的优先顺序一样。
+            first_choice: AtomicU8::new(Family::V6.encode()),
+            dials: Mutex::new(DialMemory::default()),
             settled: watch::Sender::new(!waits_for_detection),
             first_wait: OnceLock::new(),
         };
         selector.publish(policy);
+        selector.publish_first_choice(Family::V6);
         selector
     }
 
@@ -337,27 +570,133 @@ impl FamilySelector {
         FamilyPolicy::decode(self.policy.load(Ordering::Acquire))
     }
 
-    /// 按当前选择筛拨号候选。
+    /// 两族都用时先拨哪一族。
+    pub fn first_choice(&self) -> Family {
+        Family::decode(self.first_choice.load(Ordering::Acquire))
+    }
+
+    /// 按当前选择把拨号候选排成先后两组。
     ///
-    /// 选定了某一族时：候选里有这一族的地址就只留这一族；一个都没有的话，
-    /// 非严格模式原样返回（目标只有另一族的地址），严格模式报
+    /// 选定了某一族时：候选里有这一族的地址就只留这一族，没有后备；一个都没有
+    /// 的话，非严格模式原样返回（目标只有另一族的地址），严格模式报
     /// [`Error::FamilyNotAllowed`]。
-    pub fn select(&self, candidates: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
-        let FamilyPolicy::Only(family) = self.policy() else {
-            return Ok(candidates);
-        };
+    ///
+    /// 两族都用时：先拨的是这条隧道上最近拨得通的那一族（[`Self::first_choice`]），
+    /// 另一族的地址作为后备。目标只有一族的地址时没有取舍可做，也就没有后备。
+    pub fn plan(&self, candidates: Vec<SocketAddr>) -> Result<DialPlan> {
         if candidates.is_empty() {
-            return Ok(candidates);
+            return Ok(DialPlan::single(candidates));
         }
-        let (wanted, other): (Vec<_>, Vec<_>) = candidates
-            .into_iter()
-            .partition(|addr| Family::of(addr) == family);
-        if !wanted.is_empty() {
-            Ok(wanted)
-        } else if self.strict {
-            Err(Error::FamilyNotAllowed(family.name()))
-        } else {
-            Ok(other)
+        match self.policy() {
+            FamilyPolicy::Only(family) => {
+                let (wanted, other): (Vec<_>, Vec<_>) = candidates
+                    .into_iter()
+                    .partition(|addr| Family::of(addr) == family);
+                if !wanted.is_empty() {
+                    Ok(DialPlan::single(wanted))
+                } else if self.strict {
+                    Err(Error::FamilyNotAllowed(family.name()))
+                } else {
+                    Ok(DialPlan::single(other))
+                }
+            }
+            FamilyPolicy::Dual => {
+                let preferred = self.first_choice();
+                let (first, fallback): (Vec<_>, Vec<_>) = candidates
+                    .into_iter()
+                    .partition(|addr| Family::of(addr) == preferred);
+                if first.is_empty() {
+                    Ok(DialPlan::single(fallback))
+                } else {
+                    Ok(DialPlan { first, fallback })
+                }
+            }
+        }
+    }
+
+    /// 解析结果够不够做决定。
+    ///
+    /// 选定了只用某一族、候选里却没有这一族的地址时，要分清两种情况：服务器明确
+    /// 回答没有（目标只有另一族的地址，按 [`Self::plan`] 的规则处理），还是这
+    /// 一族的查询没有得到回答（超时之类）。后一种不知道目标有没有这一族的地址，
+    /// 改走另一族就可能把本该走 IPv6 的连接发到 IPv4 出口上，所以报
+    /// [`Error::FamilyLookupFailed`]，让客户端重试。
+    ///
+    /// `v4_unknown` / `v6_unknown`：这一族的查询是否没有得到回答。
+    pub fn require_answer(
+        &self,
+        candidates: &[SocketAddr],
+        v4_unknown: bool,
+        v6_unknown: bool,
+    ) -> Result<()> {
+        let FamilyPolicy::Only(family) = self.policy() else {
+            return Ok(());
+        };
+        let unknown = match family {
+            Family::V4 => v4_unknown,
+            Family::V6 => v6_unknown,
+        };
+        if unknown && !candidates.iter().any(|addr| Family::of(addr) == family) {
+            return Err(Error::FamilyLookupFailed(family.name()));
+        }
+        Ok(())
+    }
+
+    /// 记下一次「两族之间做了取舍」的拨号的结果，必要时换先拨的那一族。
+    pub fn learn(&self, outcome: DialOutcome) {
+        self.learn_at(outcome, Instant::now());
+    }
+
+    fn learn_at(&self, outcome: DialOutcome, now: Instant) {
+        let mut dials = self
+            .dials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dials.record(outcome, now);
+        let first = self.first_choice();
+        if !dials.should_switch(first, now) {
+            return;
+        }
+        let next = first.other();
+        let rate = |tally: &Tally| {
+            tally.success_rate(now).map_or_else(
+                || "没有数据".to_owned(),
+                |rate| format!("{:.0}%", rate * 100.0),
+            )
+        };
+        let (v4, v6) = (rate(&dials.v4), rate(&dials.v6));
+        dials.hold_until = Some(now + MEMORY_HOLD);
+        self.first_choice.store(next.encode(), Ordering::Release);
+        drop(dials);
+        info!(
+            tunnel = %self.tunnel,
+            ipv4_success = %v4,
+            ipv6_success = %v6,
+            "两族都用时改为先拨 {}：它最近的拨号成功率更高",
+            next.name()
+        );
+        self.publish_first_choice(next);
+    }
+
+    /// 换了出口（新账号）：之前记的拨号成败说的是旧出口，从头记。
+    fn forget_dials(&self) {
+        *self
+            .dials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = DialMemory::default();
+        self.first_choice
+            .store(Family::V6.encode(), Ordering::Release);
+        self.publish_first_choice(Family::V6);
+    }
+
+    fn publish_first_choice(&self, first: Family) {
+        for family in [Family::V4, Family::V6] {
+            gauge!(
+                M_EGRESS_FAMILY_FIRST,
+                "tunnel" => self.tunnel.clone(),
+                "family" => family.label()
+            )
+            .set(if family == first { 1.0 } else { 0.0 });
         }
     }
 
@@ -401,6 +740,7 @@ impl FamilySelector {
 
     /// 已经切换到一个新出口：丢掉对旧出口的印象，按新出口的探测结果重新选。
     pub fn adopt(&self, check: &ExitCheck) {
+        self.forget_dials();
         self.remember(check, true);
     }
 
@@ -433,10 +773,14 @@ impl FamilySelector {
         memory.v4.update(Some(&check.v4));
         memory.v6.update(check.v6.as_ref());
         let (v4, v6) = (memory.v4.standing, memory.v6.standing);
-        gauge!(M_REPUTATION_FAMILY_STATUS, "family" => Family::V4.label())
-            .set(Standing::gauge_value(v4));
-        gauge!(M_REPUTATION_FAMILY_STATUS, "family" => Family::V6.label())
-            .set(Standing::gauge_value(v6));
+        for (family, standing) in [(Family::V4, v4), (Family::V6, v6)] {
+            gauge!(
+                M_REPUTATION_FAMILY_STATUS,
+                "tunnel" => self.tunnel.clone(),
+                "family" => family.label()
+            )
+            .set(Standing::gauge_value(standing));
+        }
 
         let policy = match self.mode {
             FamilyMode::Auto => auto_policy(v4, v6),
@@ -465,11 +809,12 @@ impl FamilySelector {
                 FamilyPolicy::Dual => true,
                 FamilyPolicy::Only(only) => only == family,
             };
-            gauge!(M_EGRESS_FAMILY_ACTIVE, "family" => family.label()).set(if active {
-                1.0
-            } else {
-                0.0
-            });
+            gauge!(
+                M_EGRESS_FAMILY_ACTIVE,
+                "tunnel" => self.tunnel.clone(),
+                "family" => family.label()
+            )
+            .set(if active { 1.0 } else { 0.0 });
         }
     }
 }
@@ -477,15 +822,22 @@ impl FamilySelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::EgressConfig;
 
     fn selector(family: FamilyMode, strict_family: bool) -> FamilySelector {
         FamilySelector::new(
             &EgressConfig {
                 family,
                 strict_family,
+                ..EgressConfig::default()
             },
             true,
         )
+    }
+
+    /// 按当前选择筛出来的全部地址，先拨的在前。
+    fn select(selector: &FamilySelector, candidates: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+        selector.plan(candidates).map(DialPlan::into_ordered)
     }
 
     fn check(v4: Verdict, v6: Verdict) -> ExitCheck {
@@ -801,11 +1153,19 @@ mod tests {
 
     // ── 拨号候选的筛选 ────────────────────────────────────────────────────
 
+    /// 两族都用：一个地址都不丢，但分成先后两组——先拨 IPv6，IPv4 是后备。
     #[test]
-    fn dual_policy_keeps_every_candidate() {
+    fn dual_policy_keeps_every_candidate_and_dials_one_family_first() {
         let selector = selector(FamilyMode::Dual, true);
-        let candidates = addrs(&[V6_A, V4_A, V6_B, V4_B]);
-        assert_eq!(selector.select(candidates.clone()).unwrap(), candidates);
+        let plan = selector.plan(addrs(&[V6_A, V4_A, V6_B, V4_B])).unwrap();
+        assert_eq!(plan.first, addrs(&[V6_A, V6_B]));
+        assert_eq!(plan.fallback, addrs(&[V4_A, V4_B]));
+        assert_eq!(plan.choice(), Some(Family::V6));
+
+        // 目标只有一族的地址：没有取舍可做，也没有后备。
+        let plan = selector.plan(addrs(&[V4_A, V4_B])).unwrap();
+        assert_eq!(plan, DialPlan::single(addrs(&[V4_A, V4_B])));
+        assert_eq!(plan.choice(), None);
     }
 
     /// 「只用 IPv6」的核心：有 IPv6 地址的目标，候选里不留 IPv4——IPv6 再慢也
@@ -813,13 +1173,12 @@ mod tests {
     #[test]
     fn single_family_policy_drops_the_other_family() {
         let selector = selector(FamilyMode::Ipv6, false);
-        assert_eq!(
-            selector.select(addrs(&[V6_A, V4_A, V6_B, V4_B])).unwrap(),
-            addrs(&[V6_A, V6_B])
-        );
+        let plan = selector.plan(addrs(&[V6_A, V4_A, V6_B, V4_B])).unwrap();
+        assert_eq!(plan, DialPlan::single(addrs(&[V6_A, V6_B])));
+        assert_eq!(plan.choice(), None, "选定一族时没有后备");
         let selector = self::selector(FamilyMode::Ipv4, false);
         assert_eq!(
-            selector.select(addrs(&[V6_A, V4_A, V6_B, V4_B])).unwrap(),
+            select(&selector, addrs(&[V6_A, V4_A, V6_B, V4_B])).unwrap(),
             addrs(&[V4_A, V4_B])
         );
     }
@@ -829,37 +1188,211 @@ mod tests {
     fn targets_without_the_chosen_family() {
         let lenient = selector(FamilyMode::Ipv6, false);
         assert_eq!(
-            lenient.select(addrs(&[V4_A, V4_B])).unwrap(),
+            select(&lenient, addrs(&[V4_A, V4_B])).unwrap(),
             addrs(&[V4_A, V4_B])
         );
 
         let strict = selector(FamilyMode::Ipv6, true);
-        let error = strict.select(addrs(&[V4_A, V4_B])).unwrap_err();
+        let error = strict.plan(addrs(&[V4_A, V4_B])).unwrap_err();
         assert!(matches!(error, Error::FamilyNotAllowed("IPv6")), "{error}");
         assert_eq!(
-            strict.select(addrs(&[V4_A, V6_A])).unwrap(),
+            select(&strict, addrs(&[V4_A, V6_A])).unwrap(),
             addrs(&[V6_A]),
             "严格模式不影响有 IPv6 地址的目标"
         );
-        assert!(strict.select(Vec::new()).unwrap().is_empty());
+        assert!(select(&strict, Vec::new()).unwrap().is_empty());
     }
 
     #[test]
     fn auto_selection_follows_the_detected_policy() {
         let selector = selector(FamilyMode::Auto, false);
         let candidates = addrs(&[V6_A, V4_A]);
-        assert_eq!(selector.select(candidates.clone()).unwrap(), candidates);
+        assert_eq!(select(&selector, candidates.clone()).unwrap(), candidates);
 
         selector.observe(&check(china("IPv4"), clean()));
-        assert_eq!(selector.select(candidates.clone()).unwrap(), addrs(&[V6_A]));
         assert_eq!(
-            selector.select(addrs(&[V4_A])).unwrap(),
+            selector.plan(candidates.clone()).unwrap(),
+            DialPlan::single(addrs(&[V6_A]))
+        );
+        assert_eq!(
+            select(&selector, addrs(&[V4_A])).unwrap(),
             addrs(&[V4_A]),
             "只有 IPv4 地址的网站仍然能打开"
         );
 
         selector.observe(&check(clean(), clean()));
-        assert_eq!(selector.select(candidates.clone()).unwrap(), candidates);
+        assert_eq!(select(&selector, candidates.clone()).unwrap(), candidates);
+    }
+
+    // ── 两族都用时先拨哪一族 ──────────────────────────────────────────────
+
+    fn outcome(first: Family, winner: Option<Family>) -> DialOutcome {
+        DialOutcome {
+            first,
+            winner,
+            fallback_tried: winner != Some(first),
+            fallback_failed: false,
+        }
+    }
+
+    /// 两族都拨得通时一直先拨 IPv6：偶尔的失败不会让它换。
+    #[test]
+    fn a_working_first_family_stays_first() {
+        let selector = selector(FamilyMode::Dual, false);
+        let now = Instant::now();
+        for round in 0..200 {
+            // 每 20 次里有一次 IPv6 没连上、IPv4 接上（5% 失败）。
+            let winner = if round % 20 == 19 {
+                Family::V4
+            } else {
+                Family::V6
+            };
+            selector.learn_at(outcome(Family::V6, Some(winner)), now);
+        }
+        assert_eq!(selector.first_choice(), Family::V6);
+    }
+
+    /// 先拨的那一族坏了：几次之后换成另一族，之后的请求直接拨另一族。
+    #[test]
+    fn a_broken_first_family_is_replaced() {
+        let selector = selector(FamilyMode::Dual, false);
+        let now = Instant::now();
+        let candidates = addrs(&[V6_A, V4_A]);
+        assert_eq!(
+            selector.plan(candidates.clone()).unwrap().first,
+            addrs(&[V6_A])
+        );
+
+        // IPv6 不通，每次都是等到后备的 IPv4 才连上。
+        for round in 1..MEMORY_MIN_SAMPLES {
+            selector.learn_at(outcome(Family::V6, Some(Family::V4)), now);
+            assert_eq!(
+                selector.first_choice(),
+                Family::V6,
+                "第 {round} 次还不够下结论"
+            );
+        }
+        selector.learn_at(outcome(Family::V6, Some(Family::V4)), now);
+        assert_eq!(selector.first_choice(), Family::V4);
+        let plan = selector.plan(candidates).unwrap();
+        assert_eq!(plan.first, addrs(&[V4_A]));
+        assert_eq!(plan.fallback, addrs(&[V6_A]));
+    }
+
+    /// 整个请求都失败（目标本身不通）时两族各记一次失败，不会因此偏向哪一族。
+    #[test]
+    fn dead_targets_do_not_shift_the_choice() {
+        let selector = selector(FamilyMode::Dual, false);
+        let now = Instant::now();
+        for _ in 0..100 {
+            selector.learn_at(
+                DialOutcome {
+                    first: Family::V6,
+                    winner: None,
+                    fallback_tried: true,
+                    fallback_failed: true,
+                },
+                now,
+            );
+        }
+        assert_eq!(selector.first_choice(), Family::V6);
+    }
+
+    /// 两族都差不多糟（隧道整体在丢握手包）时不来回换；换过一次之后至少保持
+    /// 一分钟。
+    #[test]
+    fn the_choice_does_not_flap() {
+        let selector = selector(FamilyMode::Dual, false);
+        let mut now = Instant::now();
+        // IPv6 全部失败 → 换成 IPv4。
+        for _ in 0..MEMORY_MIN_SAMPLES {
+            selector.learn_at(outcome(Family::V6, Some(Family::V4)), now);
+        }
+        assert_eq!(selector.first_choice(), Family::V4);
+
+        // 接着 IPv4 也全部失败、IPv6 反而能连上：保持期内不换回去。
+        for _ in 0..MEMORY_WINDOW {
+            selector.learn_at(outcome(Family::V4, Some(Family::V6)), now);
+        }
+        assert_eq!(selector.first_choice(), Family::V4, "保持期内不换");
+
+        // 保持期过后，IPv6 的成功率明显更高，才换回去。
+        now += MEMORY_HOLD;
+        selector.learn_at(outcome(Family::V4, Some(Family::V6)), now);
+        assert_eq!(selector.first_choice(), Family::V6);
+    }
+
+    /// 很久以前的结果不算数：另一族的数据过期后，先拨的那一族变差了照样会换。
+    #[test]
+    fn old_results_expire() {
+        let mut tally = Tally::default();
+        let start = Instant::now();
+        for _ in 0..MEMORY_MIN_SAMPLES {
+            tally.push(false, start);
+        }
+        assert_eq!(tally.success_rate(start), Some(0.0));
+        let later = start + MEMORY_STALE_AFTER + Duration::from_secs(1);
+        assert_eq!(tally.success_rate(later), None);
+        // 过期之后新的结果从头记。
+        tally.push(true, later);
+        assert_eq!(tally.len, 1);
+    }
+
+    #[test]
+    fn success_rate_counts_only_the_recorded_results() {
+        let mut tally = Tally::default();
+        let now = Instant::now();
+        for index in 0..MEMORY_MIN_SAMPLES {
+            assert_eq!(
+                tally.success_rate(now),
+                None,
+                "不到 {MEMORY_MIN_SAMPLES} 次不下结论"
+            );
+            tally.push(index % 4 != 0, now);
+        }
+        assert_eq!(tally.success_rate(now), Some(0.75));
+        // 窗口满了之后只看最近 32 次。
+        for _ in 0..MEMORY_WINDOW {
+            tally.push(true, now);
+        }
+        assert_eq!(tally.success_rate(now), Some(1.0));
+    }
+
+    /// 换了出口之后，对旧出口记的拨号成败不带过去。
+    #[test]
+    fn adopting_a_new_exit_forgets_the_dial_history() {
+        let selector = selector(FamilyMode::Auto, false);
+        let now = Instant::now();
+        selector.observe(&check(clean(), clean()));
+        for _ in 0..MEMORY_MIN_SAMPLES {
+            selector.learn_at(outcome(Family::V6, Some(Family::V4)), now);
+        }
+        assert_eq!(selector.first_choice(), Family::V4);
+        selector.adopt(&check(clean(), clean()));
+        assert_eq!(selector.first_choice(), Family::V6);
+    }
+
+    #[test]
+    fn plan_keeps_room_for_the_fallback_family() {
+        let mut plan = DialPlan {
+            first: addrs(&[V6_A, V6_B, V6_A]),
+            fallback: addrs(&[V4_A, V4_B]),
+        };
+        plan.dedup_and_truncate(2);
+        assert_eq!(plan.first, addrs(&[V6_A]));
+        assert_eq!(plan.fallback, addrs(&[V4_A]), "后备至少留一个名额");
+
+        let mut plan = DialPlan {
+            first: addrs(&[V6_A, V6_B]),
+            fallback: addrs(&[V4_A, V4_B]),
+        };
+        plan.dedup_and_truncate(1);
+        assert_eq!(plan.first, addrs(&[V6_A]));
+        assert!(plan.fallback.is_empty(), "只取一个地址时取先拨的那一族");
+
+        let mut plan = DialPlan::single(addrs(&[V4_A, V4_B, V4_A]));
+        plan.dedup_and_truncate(8);
+        assert_eq!(plan.first, addrs(&[V4_A, V4_B]));
     }
 
     // ── 启动后等第一次检测 ────────────────────────────────────────────────
@@ -932,6 +1465,7 @@ mod tests {
         let egress = |family| EgressConfig {
             family,
             strict_family: false,
+            ..EgressConfig::default()
         };
         for selector in [
             FamilySelector::new(&egress(FamilyMode::Ipv6), true),
@@ -945,5 +1479,33 @@ mod tests {
             selector.wait_until_settled().await;
             assert_eq!(started.elapsed(), Duration::ZERO);
         }
+    }
+
+    /// 只用 IPv6 时，AAAA 查询没问到（超时）不等于目标没有 IPv6 地址：不能就此
+    /// 改走 IPv4。明确没有 AAAA 的目标照旧。
+    #[test]
+    fn an_unanswered_lookup_is_not_treated_as_no_address() {
+        let v4_only = addrs(&["192.0.2.1:443"]);
+        let both = addrs(&["[2001:db8::1]:443", "192.0.2.1:443"]);
+
+        let ipv6 = selector(FamilyMode::Ipv6, false);
+        assert!(matches!(
+            ipv6.require_answer(&v4_only, false, true),
+            Err(Error::FamilyLookupFailed("IPv6"))
+        ));
+        assert!(ipv6.require_answer(&v4_only, false, false).is_ok());
+        assert!(ipv6.require_answer(&both, false, false).is_ok());
+        // 另一族没问到无所谓：反正不用它。
+        assert!(ipv6.require_answer(&both[..1], true, false).is_ok());
+
+        let ipv4 = selector(FamilyMode::Ipv4, false);
+        assert!(matches!(
+            ipv4.require_answer(&both[..1], true, false),
+            Err(Error::FamilyLookupFailed("IPv4"))
+        ));
+
+        // 两族都用时，问到哪一族就用哪一族。
+        let dual = selector(FamilyMode::Dual, false);
+        assert!(dual.require_answer(&v4_only, false, true).is_ok());
     }
 }
