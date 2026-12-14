@@ -12,11 +12,60 @@
 - **SIGTERM/SIGINT 优雅停机**，所有子任务响应 CancellationToken，WireGuard 后台任务正常 abort，无残留。
 - **Prometheus 指标** 暴露在 `/metrics` 端点（默认 `127.0.0.1:9090`）：连接数、流量字节、探针成败、UDP 回压/丢包、隧道重建与活跃 generation、重注册次数、身份轮转次数、活跃 UDP ASSOCIATE 数。
 - **配置变更检测（解析校验，不热应用）** — `config.toml` 改动会被监听并立即重新解析，TOML 语法错或字段错会马上在日志里报告；**但新配置不会自动应用到运行中的进程**，改完后需 `sudo systemctl restart warp-rust` 才生效。`systemd restart` 不会动 `data/account.json`，正在跑的 WARP 凭据/身份轮转状态都会保留。
+- **多条隧道分担新连接**（v0.7.0）：`[warp] tunnels = 3` 让一个实例同时用 3 个 WARP 账户、3 条隧道，新连接分给最近新建连接最少的那条。每条隧道各自探测、各自重连、各自换 IP，一条出问题不影响其余几条。默认 1 条，行为和以前一样。详见下文「v0.7.0」。
+- **域名解析不依赖单一 DNS**（v0.7.0）：宿主 DNS 查询失败或者 1 秒没回答时改经隧道查询；查询失败只缓存 1 秒，并且沿用刚过期的结果。
 - **单实例 3 万条并发连接**（v0.6.0）：连接缓冲按需分配、空闲归还，空闲连接每条约 9 KiB；全部连接共用一份内存预算，预算用完时连接降速而不是多占内存；并发上限按内存自动推算，2 GiB 起就是单实例上限 30000。已建立连接和建连请求分别限流，坏线路下的客户端重试不会无界放大内存占用。详见下文「高并发部署」。
 - **DoS 防护**（v0.1.1）：内置最大并发上限、握手超时、idle 超时、鉴权失败延迟（防暴破），全部可在 `[limits]` 调
 - **开放代理保护**（v0.1.1 + v0.3.2 收紧）：启动前校验，**拒绝**「非 loopback bind + 无 auth」组合启动。可通过 `WARP_RUST_ALLOW_OPEN_PROXY=1` 整体跳过校验（高风险）；**容器场景**还可通过 `WARP_RUST_TRUSTED_HOST_NET=1` 仅放行「容器内 0.0.0.0 + 宿主 `-p 127.0.0.1:...` 限定」这一窄场景。仓库 `scripts/run-docker.sh` / `docker-compose.yml` / `scripts/quickstart.sh` 已默认注入；**裸 `docker run -p 1080:1080 ghcr.io/...` 启动失败**（v0.3.2 BREAKING：必须显式 opt-in，杜绝意外把无鉴权 SOCKS5 挂到宿主 INADDR_ANY）。
-- **DNS 可选隧道隔离**（v0.1.1）：`[dns].mode = "tunnel"` 开启后，Domain ATYP 解析也走 WARP，不再向宿主 DNS 泄漏
+- **DNS 可选隧道隔离**（v0.1.1）：`[dns].mode = "tunnel"` 开启后，Domain ATYP 解析只走 WARP，不向宿主 DNS 泄漏
 - **多架构发布**：每个 release 自动发布 Docker 镜像（linux/amd64 + linux/arm64）与预编译二进制（Linux x86_64-musl / Linux aarch64-musl / Windows x86_64 / macOS Apple Silicon）。
+
+## v0.7.0：多条隧道分担新连接，域名解析不再放大故障
+
+| 现象 | 根因 | 现在 |
+| --- | --- | --- |
+| 连接数不高，但每秒新建连接一多，新连接就大量超时（已建立的连接正常） | 一个实例只有一个 WARP 账户、一条隧道，所有新连接都从它出去 | `[warp] tunnels = N`：N 个账户、N 条隧道，新连接分给最近 1 秒新建最少的那条 |
+| 健康探测失败一轮，所有新连接被拒绝约 7 秒 | 一轮失败就把整个服务判成不健康，直到重连、复查完成 | 连续 2 轮失败才停止给**那一条**隧道分新连接；所有隧道都不健康才拒绝（只有一条隧道时同样受益） |
+| 每个请求 IPv4、IPv6 各拨一次，新建连接数翻倍 | 两族地址都有的目标按 Happy Eyeballs 两族几乎同时拨 | 每条隧道记着最近哪一族连得成，先只拨那一族，失败或 2 秒没连上才换另一族 |
+| 宿主 DNS 一阵一阵超时，这段时间大量请求「域名解析不出地址」 | 只问宿主 DNS；一次超时被当成「没有这个域名」缓存 5 秒；缓存一过期，刚解析出来过的地址也用不上 | 宿主 DNS 失败或 1 秒没回答就经隧道查询；失败只缓存 1 秒；查询失败时沿用过期不超过 1 小时的结果 |
+
+### 开启多条隧道
+
+```toml
+[warp]
+tunnels = 3
+```
+
+重启后的过程：
+
+1. 现有账户（`data/account.json`）是第 0 条隧道，照常启动，不会被替换。
+2. 第 1、2 条隧道各注册一个新的免费 WARP 账户，存到 `data/t1/account.json`、`data/t2/account.json`。两次注册之间隔 `tunnel_register_spacing`（默认 30 秒），期间已经就绪的隧道照常服务。以后重启直接用盘上的账户，不再注册。
+3. 每条隧道通过第一次健康探测后开始接新连接（日志 `隧道就绪，开始接新连接 tunnel=1`）。账户已经在盘上的几条，启动时会一起等到就绪再开始接新连接（最多等 15 秒），免得刚启动的连接全压在第 0 条上。
+
+之后每条隧道各管各的：
+
+- **分配**：新连接分给健康的隧道里最近 1 秒新建连接最少的那条（`tunnel_select = "round_robin"` 改为轮流）。已经建立的连接不会被挪动；同一个客户端、同一个域名的连接不保证走同一条隧道，也就是不保证从同一个出口 IP 出去。
+- **故障**：一条隧道连续 `[health] unhealthy_after`（默认 2）轮探测失败，就不再给它分新连接，并且只重连它自己；它上面已有的连接不动，其余隧道照常。探测要几十秒才能下结论，所以另有一条更快的规则：一条隧道上连续 3 个请求都拨不通、而别的隧道可用时，新连接先分给别的隧道，只每秒放一个请求过去试探，拨通一次就恢复。
+- **换 IP 和地区检测**：每条隧道各自检测、各自换账户。`[reputation] max_rotations_per_hour` 是全部隧道合计的上限。`data/identities/` 身份池由全部隧道共用，同一个账户不会同时用在两条隧道上。
+- **IPv4 / IPv6**：`[egress] family` 对每条隧道分别生效（`auto` 时各看各的检测结果）；`family_per_tunnel = ["auto", "auto", "v4"]` 可以逐条指定。
+- **日志和指标**：多条隧道时，每条隧道的日志带 `tunnel{id=N}`；连接数、拨号、探测、换 IP 等指标带 `tunnel` 标签。
+
+**回退**：把 `tunnels` 改回 1 重启，只用原来的账户；`data/t1`、`data/t2` 留在盘上，下次调大时接着用。换回 v0.6.0 的二进制也可以，配置不用改：旧版不认识的配置项会被忽略，读的是同一个 `data/account.json`。
+
+**几条合适**：没有自动伸缩，按机器手工设。每条隧道多占一个 UDP socket 和一套用户态协议栈；并发上限（单实例 30000）是全部隧道合计的，不随隧道数增加。上限 16 条。
+
+**没有在真实线路上验证过的部分**：多条隧道的分配、单条故障和恢复是用本机的 wireguard-go 对端实测的（见 [CHANGELOG](CHANGELOG.md)）；同一个 IP 注册并同时使用多个免费 WARP 账户，Cloudflare 会不会限流或另眼相看，需要在线上少量机器上先观察。建议先用 `tunnels = 1` 升级确认行为没变，再挑机器调大。
+
+### 域名解析
+
+`[dns] mode = "system"`（默认）时的顺序：
+
+1. 先问宿主 DNS。它明确回答了（有地址，或者没有这个域名）就用它的。
+2. 它报错、或者 1 秒还没回答，同时经隧道去问 `[dns] servers`（默认 1.1.1.1 和 1.0.0.1），谁先给出地址用谁的。隧道内的查询 0.4 秒没有回答就向下一个服务器再发一次，多条隧道时换一条隧道发。
+3. 都没问到：这个域名不久前（`stale_ttl`，默认 1 小时内）解析出来过，就继续用那一份地址。
+4. 还是没有才失败，并且只记 `failure_ttl`（默认 1 秒），之后的请求会重新查。
+
+`warp_rust_dns_fallback_total` 持续增长说明宿主 DNS 有问题（只是没有影响到请求），`warp_rust_dns_lookup_failed_total` 增长才是请求真的受到了影响。不想让任何查询经隧道走，设 `fallback = false`。`mode = "tunnel"` 时只经隧道查询，不会回头问宿主 DNS。
 
 ## v0.6.0：单实例 3 万条并发连接
 
@@ -120,13 +169,14 @@ v0.5.3 起两族分开判断，用哪一族由 `[egress] family` 决定：
 | `"auto"`（默认） | 按检测结果自动选。只有一族通过就只用那一族；两族都通过就两族都用；两族都没通过时用问题较轻的一族（被拦截轻于被当成中国大陆 IP），并按那一族的问题去换 IP |
 | `"ipv6"` | 只用 IPv6：有 IPv6 地址的目标只走 IPv6，IPv6 再慢也不会退回 IPv4 |
 | `"ipv4"` | 只用 IPv4 |
-| `"dual"` | 两族都用、任意一族有问题都换 IP（v0.5.2 及之前的行为） |
+| `"dual"` | 两族都用、任意一族有问题都换 IP。v0.7.0 起两族不再竞速：先拨这条隧道最近连得成的那一族，它失败或者 `[limits] family_fallback_delay`（默认 2 秒）还没连上才换另一族 |
 
 选定某一族之后：
 
 - **拨号**：有这一族地址的目标只走这一族，不再和另一族竞速。TCP 和 UDP 的域名目标都是如此。
 - **检测**：只看这一族决定要不要换 IP，候选出口也只要这一族正常就算合格。另一族被拦、被当成中国大陆 IP 都不触发换 IP，也不计入上一节的 12 小时暂停。
 - **只有另一族地址的目标**（比如只用 IPv6 时访问一个只有 IPv4 地址的网站，这样的网站很多）默认仍走另一族，否则它们会全部打不开。`[egress] strict_family = true` 时改为直接拒绝。
+- **域名查询失败不算「只有另一族地址」**（v0.7.0）。只用 IPv6 时，一个域名的 IPv6 地址查询超时了、只查到 IPv4 地址，这个请求会失败（日志 `address resolution failed`），不会改从 IPv4 出口出去；下一个请求会重新查。此前这种情况会悄悄走 IPv4。
 
 `auto` 的几个细节：
 
@@ -567,20 +617,26 @@ cargo build --release
 | `[warp]` | `tcp_buffer_size` | 每条连接每个方向的 TCP 缓冲上限，也是通告给对端的最大窗口。默认 131072。v0.6.0 起缓冲按需分配，它只决定单条连接最多用多少 |
 | `[warp]` | `reserved_bytes` | v0.5.0：在 WireGuard 报文头携带 WARP `client_id`（即其它客户端配置里的 `reserved`）。默认 `true` |
 | `[warp]` | `netstack_shards` | v0.5.0：用户态网络栈分片数。默认 `0` = 自动：v0.6.0 起按并发上限推算（约每 256 条连接一个分片，不少于按 CPU 核数算出的值，上限 256） |
+| `[warp]` | `tunnels` / `tunnel_select` / `tunnel_register_spacing` | v0.7.0：同时使用几条隧道（默认 `1`，上限 16），每条一个 WARP 账户；新连接的分配方式（默认 `"least_new_conns"`，可选 `"round_robin"`）；新增隧道注册账户的间隔（默认 `30s`） |
 | `[limits]` | `max_concurrent_connections` / `max_pending_dials` | 总连接上限与建连阶段上限。默认 按内存自动推算（2 GiB 起为 30000，范围 1..=30000）/ 512 |
 | `[limits]` | `buffer_memory_mb` | v0.6.0：全部连接的收发缓冲和中继缓冲合计最多占用的内存（MiB）。默认 `0` = 自动（内存的 25%）。用完后连接降速，不断开 |
 | `[limits]` | `relay_buffer_size` | SOCKS TCP 每方向中继缓冲的大小。默认 32768。v0.6.0 起只在有数据要转发时才占用 |
 | `[limits]` | `relay_close_grace` | v0.3.2：双向 relay 中一侧退出后给对端的优雅窗口；超时 abort 兜底。默认 `500ms` |
-| `[limits]` | `connect_timeout` / `happy_eyeballs_delay` | 全候选总超时与错峰拨号间隔 |
+| `[limits]` | `connect_timeout` / `happy_eyeballs_delay` | 全候选总超时与同一族候选的错峰拨号间隔 |
+| `[limits]` | `family_fallback_delay` | v0.7.0：先拨的那一族过了这么久还没连上，才去拨另一族。默认 `2s`；设成和 `happy_eyeballs_delay` 一样就是原来的两族几乎同时拨 |
 | `[limits]` | `max_dial_candidates` / `max_parallel_dials` | 每个目标的候选数和同时在飞拨号硬上限 |
 | `[health]` | `interval` / `timeout` / `targets` / `min_successes` | 多目标 quorum 公网出口探针 |
+| `[health]` | `unhealthy_after` / `reject_when` | v0.7.0：一条隧道连续几轮探测失败才停止给它分新连接（默认 `2`；`1` = 原来的行为）；什么时候拒绝新连接（默认 `"all_unhealthy"` = 所有隧道都不健康时，`"never"` = 从不） |
 | `[health]` | `confirm_delay` / `canary_hosts` | v0.5.0：探针失败后的复核间隔（默认 `3s`）；业务失败率过高时用来对照的知名站点 |
 | `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、连续 2 次被标记才换 IP |
 | `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
 | `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL（默认 Google 首页和搜索页）、请求 UA、换 IP 后是否注销旧账户 |
 | `[reputation]` | `detect_cn_region` / `cn_region_give_up_after` / `cn_region_pause` | v0.5.1：出口被 Google 当成中国大陆 IP 时也换 IP。默认开启；连续 3 轮换不到地区正常的出口后暂停 `12h` |
 | `[egress]` | `family` / `strict_family` | v0.5.3：新连接走 IPv4 出口还是 IPv6 出口。`"auto"`（默认，按检测结果自动选）/ `"dual"` / `"ipv6"` / `"ipv4"`；`strict_family = true` 时拒绝只有另一族地址的目标（默认 `false`） |
+| `[egress]` | `family_per_tunnel` | v0.7.0：逐条隧道指定 `family`，例如 `["auto", "auto", "v4"]`；没写到的隧道用 `family` |
 | `[dns]` | `mode` / `max_cache_entries` | 宿主/隧道 DNS 选择与有界缓存 |
+| `[dns]` | `fallback` | v0.7.0：`mode = "system"` 时，宿主 DNS 查询失败或 1 秒没回答就经隧道问 `servers`。默认 `true` |
+| `[dns]` | `negative_ttl` / `failure_ttl` / `stale_ttl` | DNS 明确回答「没有这个域名」之后缓存多久（默认 `5s`）；v0.7.0：查询没有得到回答之后隔多久再查（默认 `1s`）；查询没有得到回答时过期多久以内的旧结果继续用（默认 `1h`，`0s` 关闭） |
 | `[recovery]` | `reconnect_after` 等四档 | 触发每一级恢复动作的连续失败次数阈值 |
 | `[metrics]` | `enabled` / `bind` | Prometheus `/metrics` 端点 |
 | `[hot_reload]` | `enabled` | 是否监听配置文件变化 |
@@ -605,6 +661,8 @@ done
 ```
 
 轮转采用 round-robin；身份池为空时回退到重新注册 / 重连，不会停摆。
+
+多条隧道（v0.7.0）共用这一个身份池，同一个账户不会同时用在两条隧道上。
 
 身份池同时也是「换出口 IP」的首选候选来源：出口 IP 被 Google 标记时，会先逐个试身份池里的账户（同样要通过 Google 检测才会被采用），用完了才现场注册新账户。身份池里的账户永远不会被程序注销。
 
@@ -709,13 +767,20 @@ curl -f http://127.0.0.1:9090/healthz
 curl -f http://127.0.0.1:9090/livez
 ```
 
+v0.7.0 起，说的是某一条隧道的指标都带 `tunnel` 标签（隧道编号，只有一条隧道时是 `tunnel="0"`）：连接数、字节数、拨号、健康探针、恢复动作、隧道代际、信誉检测与换 IP、地址族。不按标签筛选的查询（`sum(rate(warp_rust_conns_opened_total[5m]))` 之类）结果和以前一样；直接按完整的指标名取单个序列的面板需要加上 `sum()` 或 `tunnel="0"`。`/healthz` 在至少有一条隧道健康时返回 200。
+
 关键指标：
 
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
 | `warp_rust_conns_opened_total` / `conns_closed_total` | counter | SOCKS5 TCP 累计开/关数 |
 | `warp_rust_conns_rejected_total` | counter | 所有资源/健康原因的累计拒绝数 |
-| `warp_rust_conns_rejected_tunnel_unhealthy_total` | counter | 隧道不健康时快速拒绝数 |
+| `warp_rust_conns_rejected_tunnel_unhealthy_total` | counter | 所有隧道都不健康（或者启动时还没有隧道就绪）时的快速拒绝数 |
+| `warp_rust_tunnels` | gauge | v0.7.0：配置的隧道条数 |
+| `warp_rust_tunnel_healthy{tunnel}` | gauge | v0.7.0：这条隧道现在是否接新连接（1 = 是） |
+| `warp_rust_tunnel_suspect{tunnel}` | gauge | v0.7.0：这条隧道上最近的请求是否连续拨不通（1 = 是）。为 1 时只要别的隧道可用，新连接先分给它们 |
+| `warp_rust_tunnel_assigned_total{tunnel}` | counter | v0.7.0：分给这条隧道的请求数。几条隧道的速率应当接近 |
+| `warp_rust_tunnel_connections{tunnel}` / `warp_rust_tunnel_pending_dials{tunnel}` | gauge | v0.7.0：这条隧道上正在转发的连接数 / 还在建连中的请求数。某一条的后者明显偏高，说明它上面的握手在变慢 |
 | `warp_rust_conns_rejected_dial_pressure_total` | counter | 达到 `max_pending_dials` 后的快速拒绝数 |
 | `warp_rust_conns_rejected_family_total` | counter | v0.5.3：`[egress] strict_family = true` 时，因目标没有选定那一族的地址而拒绝的连接数 |
 | `warp_rust_egress_family_active{family}` | gauge | v0.5.3：`ipv4` / `ipv6` 出口当前是否用于「两族地址都有」的目标（1 = 在用）。`family = "auto"` 时随检测结果变化 |
@@ -744,6 +809,9 @@ curl -f http://127.0.0.1:9090/livez
 | `warp_rust_active_tunnel_generations` | gauge | 当前仍被新旧连接持有的完整隧道/netstack 代际数；热替换时可短暂大于 1 |
 | `warp_rust_tunnel_generation_forced_retire_total` | counter | drain deadline、绝对寿命或显式清理触发的旧 generation 强制退休次数 |
 | `warp_rust_dns_query_total` / `dns_cache_hit_total` | counter | DNS 查询 / 缓存命中 |
+| `warp_rust_dns_fallback_total` | counter | v0.7.0：宿主 DNS 没问到、改经隧道问到的查询数。持续增长说明宿主 DNS 有问题，只是没有影响到请求 |
+| `warp_rust_dns_lookup_failed_total` | counter | v0.7.0：没有得到回答的查询数（能问的都问过了）。持续增长说明解析真的在失败，不是客户端在查不存在的域名 |
+| `warp_rust_dns_stale_served_total` | counter | v0.7.0：查询失败、沿用了过期结果的次数 |
 | `warp_rust_wg_tx_backpressure_total` | counter | WG 出口通道满时触发回压重试次数 |
 | `warp_rust_wg_tx_dropped_total` | counter | WG 出口通道关闭时丢弃的包（异常预警） |
 | `warp_rust_netstack_rx_queue_dropped_total` | counter | netstack 有界 RX 队列满时丢包（持续增长表示 CPU/带宽过载） |
@@ -810,12 +878,13 @@ sudo journalctl -u warp-rust --since '5 min ago' | grep -E 'fallback UDP port|HA
 ## 已知限制与注意事项
 
 - **支持 IPv4 与 IPv6 出口（v0.2.0+）。** WARP 给的 `addresses.v6` 会被解析并配置到 netstack；SOCKS5 客户端给 IPv6 目标地址、或 SOCKS5 UDP ATYP=0x04，都能通过 WARP IPv6 出口访问。Domain ATYP 会保留完整 A/AAAA 集合并按 Happy Eyeballs 错峰尝试。v0.5.3 起，`[egress] family` 选定了只用某一族时，有这一族地址的目标只在这一族的地址里错峰尝试。
-- **`DOMAIN` 类型目标地址走宿主机 DNS。** 这样最快、与 `/etc/resolv.conf` 一致，但解析查询本身不走 WARP。如果宿主机上已经有别的 VPN 客户端劫持了 `cloudflare.com` 等常用域名（macOS 上的 1.1.1.1 客户端就会这样），请用 `curl --resolve` 或者直接传 IP 来验证；这是宿主机环境问题，不是代理本身的 bug。开启 `[dns].mode = "tunnel"` 后域名走隧道内 1.1.1.1:53。
+- **`DOMAIN` 类型目标地址先走宿主机 DNS。** 这样最快、与 `/etc/resolv.conf` 一致，但解析查询本身不走 WARP（v0.7.0 起，宿主 DNS 问不到时会改经隧道查询，见「域名解析」）。如果宿主机上已经有别的 VPN 客户端劫持了 `cloudflare.com` 等常用域名（macOS 上的 1.1.1.1 客户端就会这样），请用 `curl --resolve` 或者直接传 IP 来验证；这是宿主机环境问题，不是代理本身的 bug。开启 `[dns].mode = "tunnel"` 后域名只走隧道内 1.1.1.1:53。
 - **SOCKS5 BIND 与 SOCKS5 `FRAG != 0` 不支持。** 这指 SOCKS5 自身的应用层分片字段。隧道
   netstack 已支持有界 IPv4 IP 分片/重组，IPv4 UDP payload 上限为 8164 bytes；smoltcp
   尚不能发送 IPv6 分片，所以 IPv6 UDP payload 上限为 `MTU - 48`（默认 MTU 1280 时为
   1232 bytes），超限会明确报错并计入 `packet_too_large`，不会静默丢包。
-- **单实例最多 30000 条并发 TCP 连接。** 用户态 TCP 栈只有 32768 个本地端口。需要更多请运行多个实例，见「高并发部署」。
+- **单实例最多 30000 条并发 TCP 连接。** 用户态 TCP 栈只有 32768 个本地端口。需要更多请运行多个实例，见「高并发部署」。`[warp] tunnels` 增加的是出口，不是这个上限。
+- **多条隧道时出口 IP 不固定。** 同一个客户端的连接会分到不同的隧道，从不同的 WARP 出口 IP 出去。按 IP 绑定登录状态的网站可能因此要求重新验证；遇到这种情况把 `tunnels` 设回 1。
 - **许可证。** 本二进制链接了两个 GPL-3.0 crate（`warp-wireguard-gen` 与本地 fork 的 `wireguard-netstack`），因此最终二进制为 **GPL-3.0-or-later**。详见 `LICENSE` 与 [SECURITY.md](SECURITY.md)。
 
 ## 代码结构
@@ -830,6 +899,8 @@ src/
 ├── signals.rs               SIGTERM/SIGINT → CancellationToken
 ├── fdlimit.rs               启动时提高文件描述符上限，不够时收紧并发上限
 ├── tunnel.rs                ArcSwap<ManagedTunnel>；提供 dial_tcp / bind_udp
+├── pool.rs                  隧道池：多条隧道，新连接分给谁，各自的健康状态
+├── dns.rs                   域名解析：宿主 DNS / 隧道内查询，缓存，失败时的后备
 ├── proxy/
 │   ├── mod.rs
 │   ├── tcp.rs               SOCKS5 CONNECT（并分派 UDP ASSOCIATE）
@@ -842,7 +913,7 @@ src/
 ├── health.rs                探针循环 → SupervisorEvent
 ├── reputation.rs            出口 IP 信誉监测：经隧道探测 Google，IPv4 / IPv6 分开判定
 ├── family.rs                出口地址族的选择：新连接走 IPv4 出口还是 IPv6 出口
-├── supervisor.rs            中央状态机 + 恢复阶梯
+├── supervisor.rs            每条隧道一个状态机 + 恢复阶梯
 └── metrics.rs               Prometheus exporter + axum /metrics 端点
 
 vendor/
