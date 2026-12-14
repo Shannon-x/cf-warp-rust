@@ -1,5 +1,25 @@
-//! 中央状态机。负责跑恢复阶梯、根据探针失败修复隧道、按周期刷新 WG 配置，
-//! 以及在出口 IP 被 Google 标记时更换出口 IP。
+//! 一条隧道的状态机。负责跑恢复阶梯、根据探针失败修复隧道、按周期刷新 WG
+//! 配置，以及在出口 IP 被 Google 标记时更换出口 IP。
+//!
+//! # 多条隧道（v0.7.0）
+//!
+//! `[warp] tunnels = N` 时有 N 个 [`Supervisor`]，每条隧道一个，互不牵连：各自
+//! 探测、各自重连、各自换号。一条隧道出问题只影响它自己——它被摘出去不再接
+//! 新连接，其余的照常（新连接怎么分见 `crate::pool`）。
+//!
+//! 几条隧道之间只有三样东西是共用的（[`Shared`]）：
+//!
+//! - **身份池**：同一个身份同一时间只给一条隧道用。两条隧道用同一把密钥时，
+//!   Cloudflare 只把回程流量发给其中一条。
+//! - **每小时换 IP 的轮数上限**：按几条隧道的总数算，隧道多了不会多注册账号。
+//! - **注册节拍**（`RegisterPacer`，在账号管理器里）：注册请求排成一队。
+//!
+//! # 健康判定和恢复动作分开了（v0.7.0）
+//!
+//! 此前探针失败一轮就同时做两件事：把服务标成不健康（拒绝全部新连接），并启动
+//! 恢复动作。原地重连加复查大约 7 秒，这 7 秒里新连接全部被拒——而已建立的
+//! 连接往往还在正常收发。现在恢复动作照旧（第一轮失败就原地重连），但要连续
+//! `[health] unhealthy_after`（默认 2）轮失败才停止接新连接。
 //!
 //! # 恢复动作对现有连接的影响（v0.5.0）
 //!
@@ -17,26 +37,26 @@
 
 use crate::config::{Config, FamilyMode};
 use crate::dns::Resolver;
-use crate::egress::EgressStats;
 use crate::error::{Error, Result};
-use crate::family::FamilySelector;
 use crate::health::{self, ProbeContext};
 use crate::metrics::{
     M_REPUTATION_ROTATION, M_REREGISTER, M_ROTATE, M_TUNNEL_REBUILD, M_TUNNEL_RECONNECT_IN_PLACE,
 };
+use crate::pool::TunnelSlot;
 use crate::reputation::{self, ExitProblem, Verdict};
-use crate::tunnel::{same_identity, InPlaceOutcome, ReplaceReason, Tunnel};
+use crate::tunnel::{same_identity, ConnectedTunnel, InPlaceOutcome, ReplaceReason, Tunnel};
 use crate::warp::account::AccountFile;
 use crate::warp::identity_pool::IdentityPool;
 use crate::warp::AccountManager;
 use metrics::counter;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use parking_lot::Mutex as ParkingMutex;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 use warp_wireguard_gen::WarpCredentials;
 use wireguard_netstack::WireGuardConfig;
 
@@ -67,6 +87,11 @@ pub enum RecoveryAction {
     RotateIdentity,
 }
 
+/// 连续失败 `failures` 轮之后，这条隧道是否该停止接新连接。
+fn marks_unhealthy(failures: u8, unhealthy_after: u8) -> bool {
+    failures >= unhealthy_after.max(1)
+}
+
 /// 恢复阶梯：连续失败 `n` 次时该做什么。顺序很重要——要匹配命中的最高阈值。
 fn action_for(r: &crate::config::RecoveryConfig, n: u8) -> RecoveryAction {
     if n >= r.rotate_identity_after {
@@ -85,48 +110,64 @@ fn action_for(r: &crate::config::RecoveryConfig, n: u8) -> RecoveryAction {
 /// 换 IP 的统计窗口与退避上限。
 const ROTATION_WINDOW: Duration = Duration::from_secs(60 * 60);
 const MAX_ROTATION_BACKOFF: Duration = Duration::from_secs(60 * 60);
-/// 同一轮换 IP 里相邻两次注册 API 调用之间的间隔。
-const REGISTER_SPACING: Duration = Duration::from_secs(3);
 
-/// 换出口 IP 的节流器。
+/// 多出来的隧道（第 1 条起）启动时建不起来，隔多久再试：从 30 秒起每次翻倍，
+/// 封顶 10 分钟。注册被限流是最常见的原因，重试得太勤只会让限流持续下去。
+const PROVISION_RETRY_MIN: Duration = Duration::from_secs(30);
+const PROVISION_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// 最近 1 小时内各轮换 IP 的开始时刻。几条隧道共用一份。
+pub type RotationRounds = Arc<ParkingMutex<VecDeque<Instant>>>;
+
+/// 换出口 IP 的节流器，每条隧道一个。
 ///
 /// 换 IP 要注册新账户，而新账户分到的 IP 可能同样被标记——整个出口段都被
 /// Google 标记时，不加限制就会无休止地注册账户。这里保证：
-/// - 两轮之间至少隔 `cooldown`；
+/// - 同一条隧道的两轮之间至少隔 `cooldown`；
 /// - 一轮没找到干净 IP 时冷却按 2 倍递增，封顶 1 小时；
-/// - 任意 1 小时内的轮数不超过上限。
+/// - 任意 1 小时内的轮数不超过上限——这个上限按**几条隧道的总数**算（`rounds`
+///   是共用的），隧道开得多不会让注册的账号成倍增加。
 #[derive(Debug, Default)]
 pub struct RotationGovernor {
-    rounds: VecDeque<Instant>,
+    rounds: RotationRounds,
     not_before: Option<Instant>,
     failed_rounds: u32,
 }
 
 impl RotationGovernor {
-    /// 现在能否开始新一轮；不能时返回还要等多久。
-    pub fn admit(&mut self, now: Instant, max_per_hour: u32) -> std::result::Result<(), Duration> {
-        while self
-            .rounds
-            .front()
-            .is_some_and(|start| now.saturating_duration_since(*start) >= ROTATION_WINDOW)
-        {
-            self.rounds.pop_front();
+    /// 和别的隧道共用 `rounds` 这份每小时的轮数统计。
+    pub fn sharing(rounds: RotationRounds) -> Self {
+        Self {
+            rounds,
+            ..Self::default()
         }
+    }
+
+    /// 现在能否开始新一轮；不能时返回还要等多久。放行的同时就占掉这一小时里的
+    /// 一个名额：两条隧道同时来问时，不会都以为还剩一个。
+    pub fn admit(&mut self, now: Instant, max_per_hour: u32) -> std::result::Result<(), Duration> {
         if let Some(not_before) = self.not_before {
             if now < not_before {
                 return Err(not_before - now);
             }
         }
-        if self.rounds.len() >= max_per_hour as usize {
-            let oldest = *self.rounds.front().expect("non-empty when at the cap");
+        let mut rounds = self.rounds.lock();
+        while rounds
+            .front()
+            .is_some_and(|start| now.saturating_duration_since(*start) >= ROTATION_WINDOW)
+        {
+            rounds.pop_front();
+        }
+        if rounds.len() >= max_per_hour as usize {
+            let oldest = *rounds.front().expect("non-empty when at the cap");
             return Err(ROTATION_WINDOW.saturating_sub(now.saturating_duration_since(oldest)));
         }
+        rounds.push_back(now);
         Ok(())
     }
 
-    /// 记录一轮的结果，并据此设定下一轮最早的开始时间。
+    /// 记录一轮的结果，并据此设定这条隧道下一轮最早的开始时间。
     pub fn record(&mut self, now: Instant, switched: bool, cooldown: Duration) {
-        self.rounds.push_back(now);
         let wait = if switched {
             self.failed_rounds = 0;
             cooldown
@@ -240,12 +281,158 @@ impl RotationRound {
     }
 }
 
+/// 几条隧道共用的状态。
+pub struct Shared {
+    /// 预注册的身份池（`data_dir/identities/`）。几条隧道共用一个池。
+    identity_pool: Mutex<IdentityPool>,
+    /// 每条隧道现在用的是哪个账号（设备 ID）。同一个账号不能同时给两条隧道用：
+    /// 密钥相同，Cloudflare 只会把回程流量发给最近握手的那一条。
+    devices: ParkingMutex<HashMap<usize, String>>,
+    /// 最近 1 小时内换 IP 的轮数，按总数限制。
+    rotation_rounds: RotationRounds,
+}
+
+impl Shared {
+    pub fn new(identity_pool: IdentityPool) -> Arc<Self> {
+        Arc::new(Self {
+            identity_pool: Mutex::new(identity_pool),
+            devices: ParkingMutex::new(HashMap::new()),
+            rotation_rounds: RotationRounds::default(),
+        })
+    }
+
+    /// 别的隧道是否正在用 `device_id` 这个账号；是的话返回那条隧道的编号。
+    fn used_elsewhere(&self, tunnel: usize, device_id: &str) -> Option<usize> {
+        self.devices
+            .lock()
+            .iter()
+            .find(|(holder, held)| **holder != tunnel && held.as_str() == device_id)
+            .map(|(holder, _)| *holder)
+    }
+
+    /// 登记第 `tunnel` 条隧道改用 `device_id` 这个账号（它原先登记的账号随之
+    /// 释放）。这个账号已经被别的隧道占着时不登记，返回占用者的编号。
+    fn claim(&self, tunnel: usize, device_id: &str) -> std::result::Result<(), usize> {
+        let mut devices = self.devices.lock();
+        if let Some((holder, _)) = devices
+            .iter()
+            .find(|(holder, held)| **holder != tunnel && held.as_str() == device_id)
+        {
+            return Err(*holder);
+        }
+        devices.insert(tunnel, device_id.to_owned());
+        Ok(())
+    }
+}
+
+/// 一条隧道启动所需的东西：账号凭据，和已经完成握手的隧道。
+pub struct Provisioned {
+    credentials: WarpCredentials,
+    connected: ConnectedTunnel,
+}
+
+/// 准备好第 `index` 条隧道：加载它的账号（没有就注册一个），握手建联。
+pub async fn provision(
+    index: usize,
+    account: &AccountManager,
+    shared: &Shared,
+) -> Result<Provisioned> {
+    let snapshot = account.load_or_register().await?;
+    if let Err(holder) = shared.claim(index, &snapshot.credentials.device_id) {
+        return Err(Error::other(format!(
+            "第 {index} 条隧道的账号和第 {holder} 条是同一个（设备 ID {}）。同一个账号不能\
+             同时用在两条隧道上：请删掉第 {index} 条的 account.json，程序会给它注册一个新账号",
+            snapshot.credentials.device_id
+        )));
+    }
+    info!(
+        tunnel_ip = %snapshot.wg_config.tunnel_ip,
+        peer = %snapshot.wg_config.peer_endpoint,
+        "connecting WireGuard tunnel"
+    );
+    let connected = Tunnel::connect_candidate(snapshot.wg_config).await?;
+    Ok(Provisioned {
+        credentials: snapshot.credentials,
+        connected,
+    })
+}
+
+/// 跑一条隧道需要的全部依赖。
+pub struct TunnelRuntime {
+    pub cfg: Config,
+    pub slot: Arc<TunnelSlot>,
+    pub account: Arc<AccountManager>,
+    pub resolver: Arc<Resolver>,
+    pub shared: Arc<Shared>,
+}
+
+impl TunnelRuntime {
+    /// 跑这条隧道直到停机。
+    ///
+    /// `ready`：已经准备好的账号和隧道。为 `None` 时先在后台把它们准备好，失败
+    /// 了就过一会儿再试——多出来的隧道建不起来（最常见的是注册新账号被限流）
+    /// 不该拖住整个服务，其余隧道在这期间照常接新连接。
+    pub async fn run(self, ready: Option<Provisioned>, cancel: CancellationToken) -> Result<()> {
+        let ready = match ready {
+            Some(ready) => ready,
+            None => match self.provision_until_ready(&cancel).await {
+                Some(ready) => ready,
+                // 还没准备好就停机了。
+                None => return Ok(()),
+            },
+        };
+        let wg_config = ready.connected.config.clone();
+        // 句柄里原本是空的，这里是把第一条隧道装进去，没有旧代际要 drain。
+        self.slot
+            .tunnel
+            .replace(ready.connected, ReplaceReason::Refresh);
+        Supervisor::new(
+            self.cfg,
+            self.slot,
+            self.account,
+            self.resolver,
+            self.shared,
+            ready.credentials,
+            wg_config,
+        )
+        .run(cancel)
+        .await
+    }
+
+    async fn provision_until_ready(&self, cancel: &CancellationToken) -> Option<Provisioned> {
+        let index = self.slot.index();
+        let mut retry_in = PROVISION_RETRY_MIN;
+        loop {
+            let attempt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                attempt = provision(index, &self.account, &self.shared) => attempt,
+            };
+            match attempt {
+                Ok(ready) => return Some(ready),
+                Err(e) => warn!(
+                    error = %e,
+                    retry_in_secs = retry_in.as_secs(),
+                    "这条隧道暂时建不起来，稍后重试；其余隧道照常服务"
+                ),
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = tokio::time::sleep(retry_in) => {}
+            }
+            retry_in = (retry_in * 2).min(PROVISION_RETRY_MAX);
+        }
+    }
+}
+
 pub struct Supervisor {
     cfg: Config,
+    /// 这个 supervisor 管的那条隧道。
+    slot: Arc<TunnelSlot>,
     account: Arc<AccountManager>,
-    tunnel: Arc<Tunnel>,
     resolver: Arc<Resolver>,
-    identity_pool: Mutex<IdentityPool>,
+    shared: Arc<Shared>,
     /// 当前生效的凭据（rotate / re-register / 换 IP 时会被更新）
     creds: Mutex<WarpCredentials>,
     /// 当前已验证的隧道配置。第一级 Reconnect 直接复用，不访问 API。
@@ -257,104 +444,92 @@ pub struct Supervisor {
     /// 处理的探针结果描述的是「动作之前」的隧道，必须丢弃；否则一串过期的失败
     /// 会连续推动恢复阶梯，造成无谓的重注册/身份轮换风暴。
     last_recovery_completed: Mutex<Option<Instant>>,
-    healthy: Arc<AtomicBool>,
-    /// 业务拨号成败统计。SOCKS5 侧写入，健康探针每轮取走并评估——这是
-    /// supervisor 唯一能看见「业务路径」的窗口。
-    egress: Arc<EgressStats>,
     /// 恢复动作结束后叫醒健康探针立刻复查，而不是等下一个探测周期。
     reprobe: Arc<Notify>,
     rotation: Mutex<RotationGovernor>,
     cn_region: Mutex<RegionGuard>,
-    /// 新连接走 IPv4 出口还是 IPv6 出口。SOCKS5 侧读，信誉监测和换 IP 时写。
-    families: Arc<FamilySelector>,
 }
 
 impl Supervisor {
+    /// `slot` 里的隧道已经建好；`creds` / `wg_config` 是它现在用的账号和配置。
+    ///
+    /// 这条隧道是否健康、业务拨号的成败、新连接走哪一族，都记在 `slot` 上：
+    /// SOCKS5 一侧读写的也是它。健康标志初始为 `false`，首次公网探针成功前不给
+    /// 这条隧道分配连接。
     pub fn new(
         cfg: Config,
+        slot: Arc<TunnelSlot>,
         account: Arc<AccountManager>,
-        tunnel: Arc<Tunnel>,
         resolver: Arc<Resolver>,
-        identity_pool: IdentityPool,
+        shared: Arc<Shared>,
         creds: WarpCredentials,
         wg_config: WireGuardConfig,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(64);
-        let families = Arc::new(FamilySelector::new(&cfg.egress, cfg.reputation.enabled));
+        let rotation = RotationGovernor::sharing(shared.rotation_rounds.clone());
         Arc::new(Self {
             cfg,
+            slot,
             account,
-            tunnel,
             resolver,
-            identity_pool: Mutex::new(identity_pool),
+            shared,
             creds: Mutex::new(creds),
             wg_config: Mutex::new(wg_config),
             events_tx: tx,
             events_rx: Mutex::new(rx),
             consecutive_failures: Mutex::new(0),
             last_recovery_completed: Mutex::new(None),
-            healthy: Arc::new(AtomicBool::new(false)),
-            egress: Arc::new(EgressStats::new()),
             reprobe: Arc::new(Notify::new()),
-            rotation: Mutex::new(RotationGovernor::default()),
+            rotation: Mutex::new(rotation),
             cn_region: Mutex::new(RegionGuard::default()),
-            families,
         })
     }
 
-    pub fn health_flag(&self) -> Arc<AtomicBool> {
-        self.healthy.clone()
-    }
-
-    /// 交给 SOCKS5 监听器记录业务拨号成败。
-    pub fn egress_stats(&self) -> Arc<EgressStats> {
-        self.egress.clone()
-    }
-
-    /// 交给 SOCKS5 监听器决定每条新连接走哪一族出口。
-    pub fn family_selector(&self) -> Arc<FamilySelector> {
-        self.families.clone()
+    /// 这条隧道的编号，写进指标的 `tunnel` 标签。
+    fn label(&self) -> String {
+        self.slot.label().to_owned()
     }
 
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) -> Result<()> {
         info!("supervisor started");
         let mut background = tokio::task::JoinSet::new();
+        let family = self.slot.families.mode();
 
         // 健康探针
         {
             let ctx = ProbeContext {
-                tunnel: self.tunnel.clone(),
+                slot: self.slot.clone(),
                 cfg: self.cfg.health.clone(),
-                egress: self.egress.clone(),
                 resolver: self.resolver.clone(),
                 reprobe: self.reprobe.clone(),
             };
             let tx = self.events_tx.clone();
             let child = cancel.child_token();
-            background.spawn(health::probe_loop(ctx, tx, child));
+            background.spawn(health::probe_loop(ctx, tx, child).in_current_span());
         }
 
         // 出口 IP 信誉监测
         if self.cfg.reputation.enabled {
-            background.spawn(reputation::monitor_loop(
-                self.tunnel.clone(),
-                self.resolver.clone(),
-                self.cfg.reputation.clone(),
-                self.families.clone(),
-                self.healthy.clone(),
-                self.events_tx.clone(),
-                cancel.child_token(),
-            ));
+            background.spawn(
+                reputation::monitor_loop(
+                    self.slot.clone(),
+                    self.resolver.clone(),
+                    self.cfg.reputation.clone(),
+                    self.events_tx.clone(),
+                    cancel.child_token(),
+                )
+                .in_current_span(),
+            );
         } else {
             info!("exit IP reputation monitor disabled");
-            if self.cfg.egress.family == FamilyMode::Auto {
+            if family == FamilyMode::Auto {
                 info!(
                     "[egress] family = \"auto\" 要靠信誉监测的结果选地址族；监测已关闭，\
                      IPv4 和 IPv6 出口都用（等同于 \"dual\"）"
                 );
             }
         }
-        if !self.tunnel.has_ipv6() && self.cfg.egress.family == FamilyMode::Ipv6 {
+        if !self.slot.tunnel.has_ipv6() && family == FamilyMode::Ipv6 {
             if self.cfg.egress.strict_family {
                 warn!(
                     "[egress] family = \"ipv6\" 且 strict_family = true，但当前隧道没有 \
@@ -370,22 +545,25 @@ impl Supervisor {
             let interval = self.cfg.warp.refresh_interval;
             let tx = self.events_tx.clone();
             let child = cancel.child_token();
-            background.spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                ticker.tick().await; // 跳过 interval 的首次立即 fire
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = child.cancelled() => break,
-                        _ = ticker.tick() => {
-                            if tx.send(SupervisorEvent::RefreshTimerFired).await.is_err() {
-                                break;
+            background.spawn(
+                async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticker.tick().await; // 跳过 interval 的首次立即 fire
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = child.cancelled() => break,
+                            _ = ticker.tick() => {
+                                if tx.send(SupervisorEvent::RefreshTimerFired).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            });
+                .in_current_span(),
+            );
         } else {
             info!("scheduled WARP config refresh disabled");
         }
@@ -424,7 +602,7 @@ impl Supervisor {
                     debug!("discarding stale successful probe");
                     return Ok(());
                 }
-                self.healthy.store(true, Ordering::Release);
+                self.slot.set_healthy(true);
                 let mut fails = self.consecutive_failures.lock().await;
                 if *fails > 0 {
                     info!(prior_failures = *fails, "probe ok — healthy again");
@@ -439,15 +617,28 @@ impl Supervisor {
                     debug!(reason, "discarding stale failed probe");
                     return Ok(());
                 }
-                self.healthy.store(false, Ordering::Release);
+                let unhealthy_after = self.cfg.health.unhealthy_after;
                 let (action, failures) = {
                     let mut fails = self.consecutive_failures.lock().await;
                     *fails = fails.saturating_add(1);
                     let n = *fails;
                     let act = action_for(&self.cfg.recovery, n);
-                    warn!(failures = n, reason, ?act, "probe failed");
+                    warn!(
+                        failures = n,
+                        reason,
+                        ?act,
+                        still_accepting =
+                            !marks_unhealthy(n, unhealthy_after) && self.slot.is_healthy(),
+                        "probe failed"
+                    );
                     (act, n)
                 };
+                // 恢复动作从第一轮失败就开始（见下面的 escalate），但停止接新连接
+                // 要等连续失败够了轮数：一轮失败时已建立的连接往往还在正常收发，
+                // 原地重连加复查的这几秒里没有理由把新连接全部拒掉。
+                if marks_unhealthy(failures, unhealthy_after) {
+                    self.slot.set_healthy(false);
+                }
                 self.escalate(action, failures).await?;
             }
             SupervisorEvent::RefreshTimerFired => {
@@ -465,7 +656,7 @@ impl Supervisor {
                     debug!(reason, "discarding stale reputation verdict");
                     return Ok(());
                 }
-                if !self.healthy.load(Ordering::Acquire) {
+                if !self.slot.is_healthy() {
                     debug!(reason, "tunnel unhealthy; postponing exit IP rotation");
                     return Ok(());
                 }
@@ -534,19 +725,20 @@ impl Supervisor {
         reason: ReplaceReason,
     ) -> Result<WireGuardConfig> {
         match self
+            .slot
             .tunnel
             .reconnect_in_place(&cfg, prefer_other_endpoints)
             .await?
         {
             InPlaceOutcome::Switched(endpoint) => {
-                counter!(M_TUNNEL_RECONNECT_IN_PLACE).increment(1);
+                counter!(M_TUNNEL_RECONNECT_IN_PLACE, "tunnel" => self.label()).increment(1);
                 cfg.peer_endpoint = endpoint;
                 Ok(cfg)
             }
             InPlaceOutcome::IdentityChanged => {
                 info!("tunnel identity changed; rebuilding the whole tunnel");
-                let active = self.tunnel.rebuild(cfg, reason).await?;
-                counter!(M_TUNNEL_REBUILD).increment(1);
+                let active = self.slot.tunnel.rebuild(cfg, reason).await?;
+                counter!(M_TUNNEL_REBUILD, "tunnel" => self.label()).increment(1);
                 Ok(active)
             }
         }
@@ -588,10 +780,55 @@ impl Supervisor {
             return Ok(());
         }
         info!("WARP config refresh changed the tunnel identity; rebuilding");
-        let active = self.tunnel.rebuild(fresh, ReplaceReason::Refresh).await?;
+        let active = self
+            .slot
+            .tunnel
+            .rebuild(fresh, ReplaceReason::Refresh)
+            .await?;
         *self.wg_config.lock().await = active;
-        counter!(M_TUNNEL_REBUILD).increment(1);
+        counter!(M_TUNNEL_REBUILD, "tunnel" => self.label()).increment(1);
         Ok(())
+    }
+
+    /// 把这条隧道的账号换成 `file`：先登记占用（同一个账号不能同时给两条隧道
+    /// 用），再写盘。写盘失败时登记退回原来的账号。
+    async fn switch_account(&self, file: &AccountFile) -> Result<()> {
+        let index = self.slot.index();
+        let previous = self.creds.lock().await.device_id.clone();
+        if let Err(holder) = self.shared.claim(index, &file.credentials.device_id) {
+            return Err(Error::other(format!(
+                "account {} is already in use by tunnel {holder}",
+                file.credentials.device_id
+            )));
+        }
+        if let Err(e) = self.account.commit_candidate(file).await {
+            let _ = self.shared.claim(index, &previous);
+            return Err(e);
+        }
+        *self.creds.lock().await = file.credentials.clone();
+        Ok(())
+    }
+
+    /// 身份池里下一个可用的身份。池是几条隧道共用的，别的隧道正在用的跳过；
+    /// 转完一圈都不可用时返回 `None`。
+    async fn next_pool_identity(&self) -> Option<PathBuf> {
+        let mut pool = self.shared.identity_pool.lock().await;
+        for _ in 0..pool.paths().len() {
+            let file = pool.next_identity()?;
+            let in_use_by = self
+                .account
+                .device_id_of(&file)
+                .and_then(|device_id| self.shared.used_elsewhere(self.slot.index(), &device_id));
+            match in_use_by {
+                Some(holder) => debug!(
+                    file = %file.display(),
+                    holder,
+                    "skipping pool identity in use by another tunnel"
+                ),
+                None => return Some(file),
+            }
+        }
+        None
     }
 
     async fn action_reregister(&self) -> Result<()> {
@@ -601,14 +838,11 @@ impl Supervisor {
             Ok(candidate) => {
                 let next_wg = candidate.wg_config;
                 let connected = Tunnel::connect_candidate(next_wg).await?;
-                self.account
-                    .commit_candidate(&candidate.account_file)
-                    .await?;
-                *self.creds.lock().await = candidate.account_file.credentials.clone();
+                self.switch_account(&candidate.account_file).await?;
                 *self.wg_config.lock().await = connected.config.clone();
-                self.tunnel.replace(connected, ReplaceReason::Recovery);
-                counter!(M_REREGISTER).increment(1);
-                counter!(M_TUNNEL_REBUILD).increment(1);
+                self.slot.tunnel.replace(connected, ReplaceReason::Recovery);
+                counter!(M_REREGISTER, "tunnel" => self.label()).increment(1);
+                counter!(M_TUNNEL_REBUILD, "tunnel" => self.label()).increment(1);
                 Ok(())
             }
             Err(e) => {
@@ -622,23 +856,17 @@ impl Supervisor {
     }
 
     async fn action_rotate(&self) -> Result<()> {
-        let next = {
-            let mut pool = self.identity_pool.lock().await;
-            pool.next_identity()
-        };
+        let next = self.next_pool_identity().await;
         match next {
             Some(file) => {
                 let candidate = self.account.prepare_identity(&file).await?;
                 let next_wg = candidate.wg_config;
                 let connected = Tunnel::connect_candidate(next_wg).await?;
-                self.account
-                    .commit_candidate(&candidate.account_file)
-                    .await?;
-                *self.creds.lock().await = candidate.account_file.credentials.clone();
+                self.switch_account(&candidate.account_file).await?;
                 *self.wg_config.lock().await = connected.config.clone();
-                self.tunnel.replace(connected, ReplaceReason::Recovery);
-                counter!(M_ROTATE).increment(1);
-                counter!(M_TUNNEL_REBUILD).increment(1);
+                self.slot.tunnel.replace(connected, ReplaceReason::Recovery);
+                counter!(M_ROTATE, "tunnel" => self.label()).increment(1);
+                counter!(M_TUNNEL_REBUILD, "tunnel" => self.label()).increment(1);
             }
             None => {
                 // 空身份池**绝不能**是 no-op：`action_for` 在
@@ -655,6 +883,10 @@ impl Supervisor {
 
     // ─── 出口 IP 被标记 → 换 IP ────────────────────────────────────────────
 
+    fn count_rotation(&self, result: &'static str) {
+        counter!(M_REPUTATION_ROTATION, "tunnel" => self.label(), "result" => result).increment(1);
+    }
+
     async fn handle_flagged_exit(&self, problem: ExitProblem, reason: String) {
         let r = &self.cfg.reputation;
         let now = Instant::now();
@@ -663,7 +895,7 @@ impl Supervisor {
         let cn_region_paused = self.cn_region.lock().await.paused(now);
         if problem == ExitProblem::ChinaRegion {
             if let Some(remaining) = cn_region_paused {
-                counter!(M_REPUTATION_ROTATION, "result" => "cn_region_paused").increment(1);
+                self.count_rotation("cn_region_paused");
                 debug!(
                     reason,
                     resume_in_secs = remaining.as_secs(),
@@ -678,7 +910,7 @@ impl Supervisor {
             .await
             .admit(now, r.max_rotations_per_hour)
         {
-            counter!(M_REPUTATION_ROTATION, "result" => "throttled").increment(1);
+            self.count_rotation("throttled");
             match problem {
                 ExitProblem::Flagged => warn!(
                     reason,
@@ -711,15 +943,15 @@ impl Supervisor {
         let round = match outcome {
             Ok(round) => round,
             Err(e) => {
-                counter!(M_REPUTATION_ROTATION, "result" => "error").increment(1);
+                self.count_rotation("error");
                 warn!(error = %e, "更换出口 IP 失败；当前隧道保持不变，冷却后再试");
                 return;
             }
         };
         if round.switched {
-            counter!(M_REPUTATION_ROTATION, "result" => "switched").increment(1);
+            self.count_rotation("switched");
         } else {
-            counter!(M_REPUTATION_ROTATION, "result" => "exhausted").increment(1);
+            self.count_rotation("exhausted");
             warn!(
                 candidates = r.max_candidates_per_rotation,
                 cn_region_rejects = round.cn_region_rejects,
@@ -734,7 +966,7 @@ impl Supervisor {
             r.cn_region_pause,
         );
         if gave_up {
-            counter!(M_REPUTATION_ROTATION, "result" => "cn_region_gave_up").increment(1);
+            self.count_rotation("cn_region_gave_up");
             warn!(
                 rounds = r.cn_region_give_up_after,
                 pause = ?r.cn_region_pause,
@@ -759,17 +991,23 @@ impl Supervisor {
             cn_region_rejects: 0,
         };
         let old_creds = self.creds.lock().await.clone();
-        let old_exit = match self.tunnel.probe_dialer() {
+        let old_exit = match self.slot.tunnel.probe_dialer() {
             Ok(dialer) => {
-                let in_use = self.families.policy().family();
+                let in_use = self.slot.families.policy().family();
                 reputation::exit_info(&dialer, &self.resolver, r.timeout, in_use).await
             }
             Err(_) => reputation::ExitInfo::default(),
         };
 
         // 候选来源：先用身份池里预先注册好的账户，再现场注册新账户。
-        let mut pool_files = self.identity_pool.lock().await.paths().to_vec().into_iter();
-        let mut registered_before = false;
+        let mut pool_files = self
+            .shared
+            .identity_pool
+            .lock()
+            .await
+            .paths()
+            .to_vec()
+            .into_iter();
 
         for attempt in 1..=r.max_candidates_per_rotation {
             // disposable：这个账户是本轮现场注册的，没被采用就应当注销。
@@ -779,6 +1017,19 @@ impl Supervisor {
                         if candidate.account_file.credentials.device_id == old_creds.device_id =>
                     {
                         debug!(file = %file.display(), "skipping pool identity already in use");
+                        continue;
+                    }
+                    // 身份池是几条隧道共用的：别的隧道正在用的身份不能再拿来用。
+                    Ok(candidate)
+                        if self
+                            .shared
+                            .used_elsewhere(
+                                self.slot.index(),
+                                &candidate.account_file.credentials.device_id,
+                            )
+                            .is_some() =>
+                    {
+                        debug!(file = %file.display(), "skipping pool identity in use by another tunnel");
                         continue;
                     }
                     Ok(candidate) => (candidate, false),
@@ -791,11 +1042,8 @@ impl Supervisor {
                 warn!("当前是 Teams 账户，无法自动注册新身份；身份池也没有可用的候选");
                 return Ok(round);
             } else {
-                if registered_before {
-                    tokio::time::sleep(REGISTER_SPACING).await;
-                }
-                registered_before = true;
-                // 注册被 API 拒绝（多半是限流）就结束本轮，交给冷却退避。
+                // 连着注册的几个账户之间由账号管理器的注册节拍隔开。注册被 API
+                // 拒绝（多半是限流）就结束本轮，交给冷却退避。
                 (self.account.register_fresh().await?, true)
             };
 
@@ -812,7 +1060,7 @@ impl Supervisor {
             let exit = reputation::check(&dialer, &self.resolver, r).await;
             // 候选和当前出口用同一把尺子：只看切过去之后实际会用的那一族。IPv4
             // 被当成中国大陆 IP 而 IPv6 正常的候选，在只用 IPv6 时就是合格的。
-            let assessed = self.families.assess(&exit);
+            let assessed = self.slot.families.assess(&exit);
             let verdict = assessed.verdict;
             let new_exit =
                 reputation::exit_info(&dialer, &self.resolver, r.timeout, assessed.policy.family())
@@ -833,20 +1081,19 @@ impl Supervisor {
                 continue;
             }
 
-            if let Err(e) = self.account.commit_candidate(&candidate.account_file).await {
+            if let Err(e) = self.switch_account(&candidate.account_file).await {
                 connected.managed.shutdown().await;
                 self.discard_candidate(&candidate.account_file, disposable)
                     .await;
                 return Err(e);
             }
-            *self.creds.lock().await = candidate.account_file.credentials.clone();
             *self.wg_config.lock().await = connected.config.clone();
             // 新出口的两族各是什么状态刚刚探过：先按它选好地址族再切隧道，新隧道
             // 上的第一条连接就走对的那一族，不必等下一轮监测。
-            self.families.adopt(&exit);
+            self.slot.families.adopt(&exit);
             // 旧隧道本身是通的（只是 IP 被标记），而且和新隧道用的是不同的密钥，
             // 两者互不干扰：按正常刷新的窗口 drain，在途连接不会被切断。
-            self.tunnel.replace(connected, ReplaceReason::Refresh);
+            self.slot.tunnel.replace(connected, ReplaceReason::Refresh);
             info!(
                 attempt,
                 old_exit = %old_exit,
@@ -882,7 +1129,7 @@ impl Supervisor {
         }
         // 身份池里的账户是用户自己维护的，之后还可能轮换回来，永远不注销。
         let in_pool = {
-            let pool = self.identity_pool.lock().await;
+            let pool = self.shared.identity_pool.lock().await;
             pool.paths().iter().any(|path| {
                 self.account.device_id_of(path).as_deref() == Some(old.device_id.as_str())
             })
@@ -892,19 +1139,22 @@ impl Supervisor {
             return;
         }
         // 注销之后旧隧道会立刻失效，所以必须等它上面的连接 drain 完。
-        let delay = self.tunnel.drain_grace(ReplaceReason::Refresh) + Duration::from_secs(10);
+        let delay = self.slot.tunnel.drain_grace(ReplaceReason::Refresh) + Duration::from_secs(10);
         let account = self.account.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            match account.delete_account(&old).await {
-                Ok(()) => info!(device_id = %old.device_id, "replaced WARP account deleted"),
-                Err(e) => warn!(
-                    device_id = %old.device_id,
-                    error = %e,
-                    "failed to delete replaced WARP account (harmless; it is simply left unused)"
-                ),
+        tokio::spawn(
+            async move {
+                tokio::time::sleep(delay).await;
+                match account.delete_account(&old).await {
+                    Ok(()) => info!(device_id = %old.device_id, "replaced WARP account deleted"),
+                    Err(e) => warn!(
+                        device_id = %old.device_id,
+                        error = %e,
+                        "failed to delete replaced WARP account (harmless; it is simply left unused)"
+                    ),
+                }
             }
-        });
+            .in_current_span(),
+        );
     }
 }
 
@@ -912,7 +1162,7 @@ impl Supervisor {
 mod tests {
     use super::*;
     use crate::config::RecoveryConfig;
-    use crate::family::{Family, FamilyPolicy};
+    use crate::family::{Family, FamilyPolicy, FamilySelector};
 
     fn recovery() -> RecoveryConfig {
         RecoveryConfig {
@@ -1081,6 +1331,7 @@ mod tests {
             &crate::config::EgressConfig {
                 family,
                 strict_family: false,
+                ..Default::default()
             },
             true,
         )
@@ -1197,6 +1448,70 @@ mod tests {
         let (round, adopted) = rotation_round(&families(FamilyMode::Dual), &candidates, false);
         assert_eq!(adopted, None);
         assert_eq!(round.cn_region_rejects, 1);
+    }
+
+    /// 默认连续 2 轮探测失败才停止接新连接；恢复动作不受影响，第一轮失败就开始。
+    #[test]
+    fn one_failed_round_no_longer_stops_new_connections() {
+        let recovery = recovery();
+        // 第一轮失败：原地重连，但还在接新连接。
+        assert_eq!(action_for(&recovery, 1), RecoveryAction::Reconnect);
+        assert!(!marks_unhealthy(1, 2));
+        // 第二轮还失败：摘出去。
+        assert!(marks_unhealthy(2, 2));
+        assert!(marks_unhealthy(3, 2));
+        // `unhealthy_after = 1` 是 v0.6.0 及之前的行为。
+        assert!(marks_unhealthy(1, 1));
+        assert!(marks_unhealthy(1, 0), "0 当作 1，不会变成永远健康");
+        assert!(!marks_unhealthy(0, 1));
+    }
+
+    /// 每小时的换 IP 轮数按几条隧道的总数算；冷却则是每条隧道各算各的。
+    #[test]
+    fn hourly_rotation_cap_is_shared_between_tunnels() {
+        let rounds = RotationRounds::default();
+        let mut first = RotationGovernor::sharing(rounds.clone());
+        let mut second = RotationGovernor::sharing(rounds.clone());
+        let mut third = RotationGovernor::sharing(rounds);
+        let t0 = Instant::now();
+
+        // 上限 2 轮：两条隧道各换一轮之后，第三条这一小时内不能再换。
+        assert_eq!(first.admit(t0, 2), Ok(()));
+        first.record(t0, true, COOLDOWN);
+        assert_eq!(second.admit(t0, 2), Ok(()), "第一条的冷却不挡第二条");
+        second.record(t0, true, COOLDOWN);
+        assert_eq!(third.admit(t0, 2), Err(ROTATION_WINDOW));
+        // 第一条自己的冷却过了也一样：总数已经到上限。
+        assert_eq!(
+            first.admit(t0 + COOLDOWN, 2),
+            Err(ROTATION_WINDOW - COOLDOWN)
+        );
+        // 最早的两轮滑出窗口后重新放行。
+        assert_eq!(third.admit(t0 + ROTATION_WINDOW, 2), Ok(()));
+    }
+
+    /// 同一个账号同一时间只能登记给一条隧道。
+    #[test]
+    fn an_account_is_claimed_by_one_tunnel_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(IdentityPool::load(dir.path()).unwrap());
+        assert_eq!(shared.claim(0, "device-a"), Ok(()));
+        assert_eq!(shared.claim(1, "device-b"), Ok(()));
+        assert_eq!(shared.claim(1, "device-a"), Err(0), "第 0 条正在用");
+        assert_eq!(shared.used_elsewhere(1, "device-a"), Some(0));
+        assert_eq!(shared.used_elsewhere(0, "device-a"), None, "自己占的不算");
+        // 重复登记自己的账号没有问题（启动重试时会这样）。
+        assert_eq!(shared.claim(0, "device-a"), Ok(()));
+
+        // 第 0 条换了号之后，原来的账号被释放。
+        assert_eq!(shared.claim(0, "device-c"), Ok(()));
+        assert_eq!(shared.used_elsewhere(1, "device-a"), None);
+        assert_eq!(shared.claim(1, "device-a"), Ok(()));
+        assert_eq!(
+            shared.used_elsewhere(0, "device-b"),
+            None,
+            "第 1 条已经不用它了"
+        );
     }
 
     #[test]

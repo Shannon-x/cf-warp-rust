@@ -2,13 +2,23 @@
 //!
 //! 通过 `metrics` facade 注入指标，调用点不需要知道 exporter；`serve` 在
 //! 启动时挂上 `metrics-exporter-prometheus`，并用 axum 提供 `/metrics`。
+//!
+//! # `tunnel` 标签（v0.7.0）
+//!
+//! 说的是某一条隧道的指标都带 `tunnel` 标签，值是隧道编号（`"0"`、`"1"`……），
+//! 只有一条隧道时也带（`tunnel="0"`）：连接数、字节数、拨号（次数 / 失败 /
+//! 超时）、健康探针、恢复动作、隧道代际、信誉检测与换 IP、地址族。不带标签的
+//! 是整个进程的指标：并发上限和各类拒绝、缓冲内存、DNS、UDP、鉴权。
+//!
+//! 不按标签筛选的查询（`sum(rate(warp_rust_conns_opened_total[5m]))` 之类）
+//! 结果和以前一样。
 
 use crate::config::MetricsConfig;
 use crate::error::{Error, Result};
+use crate::pool::TunnelPool;
 use axum::{http::StatusCode, routing::get, Router};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -71,7 +81,16 @@ pub const M_IDLE_TIMEOUT: &str = "warp_rust_idle_timeout_total";
 pub const M_AUTH_FAIL: &str = "warp_rust_auth_fail_total";
 pub const M_DNS_CACHE_HIT: &str = "warp_rust_dns_cache_hit_total";
 pub const M_DNS_QUERY: &str = "warp_rust_dns_query_total";
+/// 没有查到记录的查询数：包括服务器明确回答「没有」和没有得到回答两种。
 pub const M_DNS_QUERY_FAIL: &str = "warp_rust_dns_query_failure_total";
+/// 没有得到回答的查询数（超时、服务器报错；能经隧道问的也问过了）。持续增长
+/// 说明解析器本身有问题，而不是客户端在查不存在的域名。
+pub const M_DNS_LOOKUP_FAILED: &str = "warp_rust_dns_lookup_failed_total";
+/// 本机 DNS 没问到（失败，或者 1 秒没回答）、改经隧道问到的查询数
+/// （`[dns] fallback`）。持续增长说明本机 DNS 有问题，只是没有影响到请求。
+pub const M_DNS_FALLBACK: &str = "warp_rust_dns_fallback_total";
+/// 查询失败、沿用了过期缓存（`[dns] stale_ttl`）的次数。
+pub const M_DNS_STALE_SERVED: &str = "warp_rust_dns_stale_served_total";
 // v0.3.x：DNS 负缓存 + singleflight
 pub const M_DNS_SINGLEFLIGHT_DEDUP: &str = "warp_rust_dns_singleflight_dedup_total";
 pub const M_DNS_NEGATIVE_CACHE_HIT: &str = "warp_rust_dns_negative_cache_hit_total";
@@ -103,9 +122,27 @@ pub const M_TUNNEL_RECONNECT_IN_PLACE: &str = "warp_rust_tunnel_reconnect_in_pla
 /// 标签：`switched` / `exhausted` / `throttled` / `error`，以及地区止损的
 /// `cn_region_gave_up`（进入暂停）/ `cn_region_paused`（暂停期内跳过）。
 pub const M_REPUTATION_ROTATION: &str = "warp_rust_reputation_rotation_total";
+/// 向隧道里发起的拨号次数（一个请求试了几个地址就算几次），带 `tunnel` 标签。
+/// 它的速率就是那条隧道每秒新建连接的数量。
 pub const M_DIAL_ATTEMPT: &str = "warp_rust_dial_attempt_total";
 pub const M_DIAL_FAILURE: &str = "warp_rust_dial_failure_total";
+/// 整个请求在 `connect_timeout` 内没连上的次数，带 `tunnel` 标签。
 pub const M_DIAL_TIMEOUT: &str = "warp_rust_dial_timeout_total";
+// v0.7.0：多条隧道
+/// 配置的隧道条数（`[warp] tunnels`）。
+pub const M_TUNNELS: &str = "warp_rust_tunnels";
+/// 这条隧道现在是否接新连接（1 = 健康），带 `tunnel` 标签。
+pub const M_TUNNEL_HEALTHY: &str = "warp_rust_tunnel_healthy";
+/// 这条隧道上最近的请求是否连续拨不通（1 = 是），带 `tunnel` 标签。为 1 时
+/// 只要还有别的隧道可用，新连接就先分给它们，不等健康探针下结论。
+pub const M_TUNNEL_SUSPECT: &str = "warp_rust_tunnel_suspect";
+/// 分给这条隧道的请求数，带 `tunnel` 标签。几条隧道的速率应当接近。
+pub const M_TUNNEL_ASSIGNED: &str = "warp_rust_tunnel_assigned_total";
+/// 这条隧道上正在转发的 TCP 连接数，带 `tunnel` 标签。
+pub const M_TUNNEL_CONNECTIONS: &str = "warp_rust_tunnel_connections";
+/// 已经分给这条隧道、还在建连中的请求数，带 `tunnel` 标签。某一条明显高于
+/// 其他几条，说明它上面的握手在变慢或者在丢。
+pub const M_TUNNEL_PENDING_DIALS: &str = "warp_rust_tunnel_pending_dials";
 
 /// 在启动期最早安装 recorder，使配置安全校验和隧道初始化阶段
 /// 产生的 counter/gauge 不会在 HTTP 服务开始前丢失。
@@ -120,7 +157,7 @@ pub fn install_recorder() -> Result<PrometheusHandle> {
 pub async fn serve(
     cfg: MetricsConfig,
     cancel: CancellationToken,
-    healthy: Arc<AtomicBool>,
+    pool: Arc<TunnelPool>,
     handle: PrometheusHandle,
 ) -> Result<()> {
     if !cfg.enabled {
@@ -134,9 +171,10 @@ pub async fn serve(
         .route(
             "/healthz",
             get(move || {
-                let healthy = healthy.clone();
+                let pool = pool.clone();
                 async move {
-                    if healthy.load(Ordering::Acquire) {
+                    // 还有隧道在接新连接就算健康：一条出问题不影响服务。
+                    if pool.any_healthy() {
                         (StatusCode::OK, "ok")
                     } else {
                         (StatusCode::SERVICE_UNAVAILABLE, "tunnel unhealthy")

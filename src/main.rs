@@ -1,8 +1,11 @@
 //! warp-rust —— 通过 Cloudflare WARP 长期常驻的 SOCKS5 代理。
 //!
 //! 启动序列：解析配置 → 初始化日志 → 安装信号处理 → 加载/注册 WARP 账号
-//! → 建立 WireGuard 隧道 → 启动 SOCKS5 监听 → 启动 supervisor →
+//! → 建立 WireGuard 隧道 → 每条隧道启动一个 supervisor → 启动 SOCKS5 监听 →
 //! 启动 metrics 服务 → 启动配置热重载 watcher → 等待 cancel token。
+//!
+//! `[warp] tunnels` 大于 1 时有多条隧道（见 `pool`）：第 0 条和以前一样在启动
+//! 时同步建好，建不起来就启动失败；其余的在后台建，建不起来只影响它自己。
 
 mod config;
 mod config_watch;
@@ -13,6 +16,7 @@ mod family;
 mod fdlimit;
 mod health;
 mod metrics;
+mod pool;
 mod proxy;
 mod reputation;
 mod signals;
@@ -23,15 +27,19 @@ mod warp;
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::supervisor::Supervisor;
-use crate::tunnel::Tunnel;
-use crate::warp::{AccountManager, IdentityPool, TransportTuning};
+use crate::pool::TunnelPool;
+use crate::supervisor::{provision, Shared, TunnelRuntime};
+use crate::warp::{AccountManager, IdentityPool, RegisterPacer, TransportTuning};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
+
+/// 多条隧道时，启动后最多等这么久让已有账号的隧道都就绪，再开始接新连接
+/// （见 [`TunnelPool::hold_new_connections`]）。到时间还没齐就不等了。
+const STARTUP_TUNNEL_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -133,47 +141,120 @@ async fn run(cli: Cli) -> Result<()> {
     //    重启都先跑一遍 WARP 注册 API + WireGuard 握手再失败（既慢又刷账号）。
     let socks_listener = proxy::bind_listener(cfg.server.bind).await?;
 
-    // 1. 加载凭据；若未注册则向 Cloudflare 申请新身份
-    let account = Arc::new(AccountManager::new(cfg.warp.clone(), tuning));
-    let snapshot = account.load_or_register().await?;
+    // 1. 每条隧道一个位置、一个账号管理器。第 0 条的账号就是数据目录下原来的
+    //    account.json；其余的在 `tN/` 下，没有就各自注册一个（注册排成一队，
+    //    之间隔开 `tunnel_register_spacing`）。
+    let pool = TunnelPool::new(&cfg);
+    let multi = pool.len() > 1;
+    let pacer = Arc::new(RegisterPacer::default());
+    let accounts: Vec<Arc<AccountManager>> = (0..pool.len())
+        .map(|index| {
+            Arc::new(AccountManager::new(
+                cfg.warp.clone(),
+                tuning.clone(),
+                index,
+                cfg.account_dir_for_tunnel(index),
+                pacer.clone(),
+            ))
+        })
+        .collect();
+    // 启动时账号已经在盘上的隧道几秒内就能建好；要现注册的不等。
+    let ready_soon: Vec<usize> = (0..pool.len())
+        .filter(|index| *index == 0 || accounts[*index].has_account())
+        .collect();
+    if multi {
+        info!(
+            tunnels = pool.len(),
+            with_account = ready_soon.len(),
+            to_register = pool.len() - ready_soon.len(),
+            select = ?cfg.warp.tunnel_select,
+            register_spacing = ?cfg.warp.tunnel_register_spacing,
+            "多条隧道：每条用自己的 WARP 账号，新连接在它们之间分配"
+        );
+        if cfg.warp.license_key.is_some() {
+            warn!(
+                "[warp] license_key 会用在每一条隧道注册的设备上；WARP+ 对同一个密钥能\
+                 绑定的设备数有上限，隧道数不要超过它"
+            );
+        }
+    }
+    if cfg.egress.family_per_tunnel.len() > pool.len() {
+        info!(
+            family_per_tunnel = cfg.egress.family_per_tunnel.len(),
+            tunnels = pool.len(),
+            "[egress] family_per_tunnel 的项数多于隧道数，多出来的几项不生效"
+        );
+    }
+    // 多条隧道时每条的日志带上 tunnel{id=N}；只有一条时日志和以前一样。
+    let tunnel_span = |index: usize| {
+        if multi {
+            tracing::info_span!("tunnel", id = index)
+        } else {
+            tracing::Span::none()
+        }
+    };
 
-    // 2. 起 WireGuard 隧道
-    info!(
-        tunnel_ip = %snapshot.wg_config.tunnel_ip,
-        peer = %snapshot.wg_config.peer_endpoint,
-        "connecting WireGuard tunnel"
-    );
-    let connected = Tunnel::connect_candidate(snapshot.wg_config.clone()).await?;
-    let active_wg_config = connected.config.clone();
-    let tunnel = Tunnel::from_connected(connected);
+    // 2. 加载身份池（为空也允许）。几条隧道共用一个池，以及每小时换 IP 的上限。
+    let shared = Shared::new(IdentityPool::load(&cfg.warp.data_dir)?);
 
-    // 3. 加载身份池（为空也允许）
-    let identity_pool = IdentityPool::load(&cfg.warp.data_dir)?;
+    // 3. 第 0 条隧道：加载凭据（未注册则向 Cloudflare 申请新身份），起 WireGuard
+    //    隧道。它建不起来就启动失败，和只有一条隧道时一样。
+    let first = provision(0, &accounts[0], &shared)
+        .instrument(tunnel_span(0))
+        .await?;
 
-    // 4. 先构造 supervisor。健康标志初始为 false；首次公网探针成功前，
-    // SOCKS5 只完成协议握手并快速返回 GeneralFailure，不再为注定失败的请求
-    // 批量分配 smoltcp socket buffer。隧道失联期间这能切断客户端重试风暴。
+    // 4. 每条隧道一个 supervisor。健康标志初始为 false；一条隧道首次公网探针
+    // 成功前不给它分配连接，全部都还没成功时 SOCKS5 只完成协议握手并快速返回
+    // GeneralFailure，不再为注定失败的请求批量分配 smoltcp socket buffer。
     // DNS 解析层由 SOCKS5、健康探针的金丝雀对照、出口 IP 信誉探测共用。
-    let resolver = Arc::new(crate::dns::Resolver::new(&cfg.dns, tunnel.clone()));
-    let supervisor = Supervisor::new(
-        cfg.clone(),
-        account.clone(),
-        tunnel.clone(),
-        resolver.clone(),
-        identity_pool,
-        snapshot.credentials,
-        active_wg_config,
-    );
-    let health_flag = supervisor.health_flag();
-    let egress_stats = supervisor.egress_stats();
-    let family_selector = supervisor.family_selector();
-
+    let resolver = Arc::new(crate::dns::Resolver::new(&cfg.dns, pool.clone()));
     let mut services = tokio::task::JoinSet::new();
-    let supervisor_cancel = cancel.clone();
-    services.spawn({
-        let sup = supervisor.clone();
-        async move { ("supervisor", sup.run(supervisor_cancel).await) }
-    });
+    let mut first = Some(first);
+    for (slot, account) in pool.slots().iter().zip(&accounts) {
+        let runtime = TunnelRuntime {
+            cfg: cfg.clone(),
+            slot: slot.clone(),
+            account: account.clone(),
+            resolver: resolver.clone(),
+            shared: shared.clone(),
+        };
+        // 第 0 条已经建好；其余的在各自的任务里建，失败了自己重试。
+        let ready = if slot.index() == 0 {
+            first.take()
+        } else {
+            None
+        };
+        let supervisor_cancel = cancel.clone();
+        services.spawn(
+            async move { ("supervisor", runtime.run(ready, supervisor_cancel).await) }
+                .instrument(tunnel_span(slot.index())),
+        );
+    }
+
+    // 多条隧道：等已有账号的那几条都通过第一次探测再开始接新连接（有上限）。
+    if multi {
+        pool.hold_new_connections();
+        let pool = pool.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let all_ready = tokio::select! {
+                _ = cancel.cancelled() => return,
+                all_ready = pool.wait_healthy(&ready_soon, STARTUP_TUNNEL_WAIT) => all_ready,
+            };
+            pool.accept_new_connections();
+            let healthy = pool.slots().iter().filter(|slot| slot.is_healthy()).count();
+            if all_ready {
+                info!(healthy, tunnels = pool.len(), "开始接新连接");
+            } else {
+                warn!(
+                    healthy,
+                    tunnels = pool.len(),
+                    waited = ?STARTUP_TUNNEL_WAIT,
+                    "有隧道还没就绪，不再等：先用已经就绪的接新连接，其余的就绪后自动加入"
+                );
+            }
+        });
+    }
 
     // 5. 启动 SOCKS5 监听（带 DoS 防护 + DNS 解析层）
     let server_cfg = cfg.server.clone();
@@ -181,9 +262,7 @@ async fn run(cli: Cli) -> Result<()> {
     let relay_buffers =
         proxy::RelayBufferPool::new(cfg.limits.relay_buffer_size, Some(buffer_budget));
     let socks_cancel = cancel.clone();
-    let socks_tunnel = tunnel.clone();
-    let socks_health = health_flag.clone();
-    let socks_egress = egress_stats.clone();
+    let socks_pool = pool.clone();
     services.spawn(async move {
         (
             "SOCKS5",
@@ -192,10 +271,7 @@ async fn run(cli: Cli) -> Result<()> {
                 server_cfg,
                 limits,
                 resolver,
-                socks_tunnel,
-                socks_health,
-                socks_egress,
-                family_selector,
+                socks_pool,
                 relay_buffers,
                 socks_cancel,
             )
@@ -207,10 +283,11 @@ async fn run(cli: Cli) -> Result<()> {
     let metrics_cfg = cfg.metrics.clone();
     let metrics_cancel = cancel.clone();
     if let Some(metrics_handle) = metrics_handle {
+        let metrics_pool = pool.clone();
         services.spawn(async move {
             (
                 "metrics",
-                metrics::serve(metrics_cfg, metrics_cancel, health_flag, metrics_handle).await,
+                metrics::serve(metrics_cfg, metrics_cancel, metrics_pool, metrics_handle).await,
             )
         });
     }
@@ -256,7 +333,7 @@ async fn run(cli: Cli) -> Result<()> {
         warn!("service shutdown grace expired; aborting remaining tasks");
         services.shutdown().await;
     }
-    tunnel.clear();
+    pool.clear();
     info!("warp-rust stopped");
     if let Some(message) = unexpected {
         Err(crate::error::Error::other(message))

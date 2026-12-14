@@ -1,6 +1,9 @@
 //! WireGuard 隧道句柄。内部持有 `ManagedTunnel`，对外暴露 `dial_tcp` /
 //! `bind_udp`；通过 `ArcSwap` 支持热替换，supervisor 重建隧道时不需要把
 //! 在飞的拨号请求全部锁住。
+//!
+//! 一个 [`Tunnel`] 对应 `[warp] tunnels` 里的一条隧道（一个 WARP 账号）。几条
+//! 隧道之间怎么分配新连接见 `crate::pool`。
 
 use crate::error::{Error, Result};
 use crate::metrics::{M_ACTIVE_TUNNEL_GENERATIONS, M_TUNNEL_GENERATIONS_FORCED_RETIRE};
@@ -214,6 +217,8 @@ impl TunnelIdentity {
 
 struct TunnelGeneration {
     id: u64,
+    /// 所属隧道的编号，写进指标的 `tunnel` 标签。
+    tunnel: Arc<str>,
     managed: ManagedTunnel,
     /// 建立这个代际时所用配置的身份部分；用于判断新配置能否原地套用。
     identity: TunnelIdentity,
@@ -222,11 +227,12 @@ struct TunnelGeneration {
 }
 
 impl TunnelGeneration {
-    fn new(connected: ConnectedTunnel) -> Self {
+    fn new(connected: ConnectedTunnel, tunnel: Arc<str>) -> Self {
         let id = NEXT_GENERATION_ID.fetch_add(1, Ordering::Relaxed);
-        gauge!(M_ACTIVE_TUNNEL_GENERATIONS).increment(1.0);
+        gauge!(M_ACTIVE_TUNNEL_GENERATIONS, "tunnel" => tunnel.to_string()).increment(1.0);
         Self {
             id,
+            tunnel,
             identity: TunnelIdentity::of(&connected.config),
             managed: connected.managed,
             retired: CancellationToken::new(),
@@ -249,6 +255,7 @@ impl TunnelGeneration {
                     // Weak 不会为了计时器保活旧 tunnel；只有仍有连接 lease 时才强退。
                     if let Some(generation) = weak.upgrade() {
                         warn!(
+                            tunnel = %generation.tunnel,
                             generation = id,
                             ?delay,
                             ?reason,
@@ -269,20 +276,26 @@ impl TunnelGeneration {
     fn force_retire(&self) {
         if !self.retired.is_cancelled() {
             self.retired.cancel();
-            counter!(M_TUNNEL_GENERATIONS_FORCED_RETIRE).increment(1);
+            counter!(
+                M_TUNNEL_GENERATIONS_FORCED_RETIRE,
+                "tunnel" => self.tunnel.to_string()
+            )
+            .increment(1);
         }
     }
 }
 
 impl Drop for TunnelGeneration {
     fn drop(&mut self) {
-        gauge!(M_ACTIVE_TUNNEL_GENERATIONS).decrement(1.0);
+        gauge!(M_ACTIVE_TUNNEL_GENERATIONS, "tunnel" => self.tunnel.to_string()).decrement(1.0);
         debug!(generation = self.id, "tunnel generation dropped");
     }
 }
 
 pub struct Tunnel {
-    /// 重建期间短暂为 `None`；此时拨号会返回 `TunnelNotReady`。
+    /// 隧道编号（`[warp] tunnels` 里的第几条），写进指标的 `tunnel` 标签。
+    label: Arc<str>,
+    /// 账号还没准备好、或者重建期间为 `None`；此时拨号会返回 `TunnelNotReady`。
     inner: ArcSwap<Option<Arc<TunnelGeneration>>>,
     generation_policy: GenerationPolicy,
 }
@@ -591,12 +604,19 @@ fn firewall_hint(failures: &[(SocketAddr, String)]) -> String {
 }
 
 impl Tunnel {
-    /// 用一条已经建联完成的隧道构造。
-    pub fn from_connected(connected: ConnectedTunnel) -> Arc<Self> {
+    /// 第 `index` 条隧道的句柄，里面还没有隧道：账号准备好、握手完成之后用
+    /// [`Self::replace`] 装进去。在那之前拨号返回 `TunnelNotReady`。
+    pub fn empty(index: usize) -> Arc<Self> {
         Arc::new(Self {
-            inner: ArcSwap::new(Arc::new(Some(Arc::new(TunnelGeneration::new(connected))))),
+            label: Arc::from(index.to_string()),
+            inner: ArcSwap::new(Arc::new(None)),
             generation_policy: GenerationPolicy::default(),
         })
+    }
+
+    /// 现在能不能经它拨号（已经建好，而且没有被退休）。
+    pub fn is_ready(&self) -> bool {
+        self.live_generation().is_ok()
     }
 
     /// 整条重建：新起一套 WireGuard 会话 + netstack，并原子地替换掉原来的隧道。
@@ -703,9 +723,10 @@ impl Tunnel {
         }
     }
 
-    /// 候选隧道和账号都已验证/持久化后，做最后的原子切换。
+    /// 候选隧道和账号都已验证/持久化后，做最后的原子切换。句柄里还没有隧道时
+    /// 就是把第一条装进去。
     pub fn replace(&self, new: ConnectedTunnel, reason: ReplaceReason) {
-        let new = Arc::new(TunnelGeneration::new(new));
+        let new = Arc::new(TunnelGeneration::new(new, self.label.clone()));
         let old = self.inner.swap(Arc::new(Some(new)));
         if let Some(old) = old.as_ref() {
             old.schedule_retirement(self.generation_policy, reason);

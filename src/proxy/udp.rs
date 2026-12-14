@@ -19,11 +19,11 @@
 //! 用的是同一个筛选函数。选定只用某一族时，域名目标解析出的另一族地址不会被
 //! 使用。
 
-use crate::dns::Resolver;
+use crate::dns::{Resolved, Resolver};
 use crate::error::{Error, Result};
 use crate::family::FamilySelector;
 use crate::metrics::{M_IDLE_TIMEOUT, M_UDP_CLIENT_RX_DROPPED};
-use crate::proxy::tcp::usable_candidates;
+use crate::proxy::tcp::dial_plan;
 use crate::tunnel::{Tunnel, TunnelUdpHandle};
 use metrics::counter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -343,10 +343,10 @@ async fn forward_client_to_tunnel(
 ) -> Result<()> {
     let parsed = parse_socks5_udp_header(packet)?;
     let candidates = match parsed.target {
-        UdpTarget::V4(sa) => vec![SocketAddr::V4(sa)],
-        UdpTarget::V6(sa) => vec![SocketAddr::V6(sa)],
+        UdpTarget::V4(sa) => Resolved::known(vec![SocketAddr::V4(sa)]),
+        UdpTarget::V6(sa) => Resolved::known(vec![SocketAddr::V6(sa)]),
         // 双栈解析 → 候选列表 v6 优先
-        UdpTarget::Domain(host, port) => resolver.resolve_dual(&host, port).await?,
+        UdpTarget::Domain(host, port) => resolver.resolve(&host, port).await?,
     };
     let dest = udp_destination(candidates, pair.v6.is_some(), families)?;
     pair.send_to(parsed.payload, dest).await
@@ -355,11 +355,12 @@ async fn forward_client_to_tunnel(
 /// UDP 无握手，没法像 TCP 那样逐个候选去试：按隧道支持的地址族和出口地址族的
 /// 选择筛过之后，取第一个。
 fn udp_destination(
-    candidates: Vec<SocketAddr>,
+    candidates: Resolved,
     tunnel_has_ipv6: bool,
     families: &FamilySelector,
 ) -> Result<SocketAddr> {
-    usable_candidates(candidates, tunnel_has_ipv6, families, 1)?
+    dial_plan(candidates, tunnel_has_ipv6, families, 1)?
+        .first
         .into_iter()
         .next()
         .ok_or_else(|| Error::other("no usable address family for UDP target"))
@@ -477,6 +478,7 @@ mod tests {
             &EgressConfig {
                 family,
                 strict_family,
+                ..EgressConfig::default()
             },
             true,
         )
@@ -495,9 +497,15 @@ mod tests {
         let dual = families(FamilyMode::Dual, false);
         let v6: SocketAddr = V6.parse().unwrap();
         let v4: SocketAddr = V4.parse().unwrap();
-        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &dual).unwrap(), v6);
-        assert_eq!(udp_destination(addrs(&[V6, V4]), false, &dual).unwrap(), v4);
-        assert!(udp_destination(addrs(&[V6]), false, &dual).is_err());
+        assert_eq!(
+            udp_destination(Resolved::known(addrs(&[V6, V4])), true, &dual).unwrap(),
+            v6
+        );
+        assert_eq!(
+            udp_destination(Resolved::known(addrs(&[V6, V4])), false, &dual).unwrap(),
+            v4
+        );
+        assert!(udp_destination(Resolved::known(addrs(&[V6])), false, &dual).is_err());
     }
 
     #[test]
@@ -505,9 +513,15 @@ mod tests {
         let v6: SocketAddr = V6.parse().unwrap();
         let v4: SocketAddr = V4.parse().unwrap();
         let ipv4 = families(FamilyMode::Ipv4, false);
-        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &ipv4).unwrap(), v4);
+        assert_eq!(
+            udp_destination(Resolved::known(addrs(&[V6, V4])), true, &ipv4).unwrap(),
+            v4
+        );
         let ipv6 = families(FamilyMode::Ipv6, false);
-        assert_eq!(udp_destination(addrs(&[V6, V4]), true, &ipv6).unwrap(), v6);
+        assert_eq!(
+            udp_destination(Resolved::known(addrs(&[V6, V4])), true, &ipv6).unwrap(),
+            v6
+        );
     }
 
     /// 客户端直接给 IP 的目标没得选：默认照发，严格模式才拒绝另一族。
@@ -515,10 +529,13 @@ mod tests {
     fn literal_targets_of_the_other_family() {
         let v4: SocketAddr = V4.parse().unwrap();
         let lenient = families(FamilyMode::Ipv6, false);
-        assert_eq!(udp_destination(vec![v4], true, &lenient).unwrap(), v4);
+        assert_eq!(
+            udp_destination(Resolved::known(vec![v4]), true, &lenient).unwrap(),
+            v4
+        );
         let strict = families(FamilyMode::Ipv6, true);
         assert!(matches!(
-            udp_destination(vec![v4], true, &strict),
+            udp_destination(Resolved::known(vec![v4]), true, &strict),
             Err(Error::FamilyNotAllowed("IPv6"))
         ));
     }

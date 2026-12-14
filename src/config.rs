@@ -127,6 +127,65 @@ pub struct WarpConfig {
     /// 数量不必受核数限制。
     #[serde(default)]
     pub netstack_shards: usize,
+    /// 同时使用多少个 WARP 账号、多少条隧道。默认 `1`：和以前完全一样。
+    ///
+    /// 每条隧道是一个独立的 WARP 账号（独立的密钥和出口会话），新连接在它们
+    /// 之间分摊，见 [`TunnelSelect`]。现场观察到单条隧道每秒新建的连接数一高，
+    /// 新连接的握手包就在 Cloudflare 一侧被丢（已建立的连接不受影响），把
+    /// 新建连接分到几条隧道上之后不再出现。
+    ///
+    /// 账号文件：第 0 条就是 `data_dir/account.json`（原来的账号，位置不变，
+    /// 所以随时可以改回 `1` 或换回旧版本），第 N 条在 `data_dir/tN/account.json`，
+    /// 不存在时自动注册。
+    #[serde(default = "default_tunnels")]
+    pub tunnels: usize,
+    /// 新连接分给哪一条隧道，见 [`TunnelSelect`]。只有一条隧道时不起作用。
+    #[serde(default)]
+    pub tunnel_select: TunnelSelect,
+    /// 给多出来的隧道注册新账号时，相邻两次注册之间至少隔这么久。Cloudflare 的
+    /// 注册接口按来源 IP 限流，一口气注册几个容易被拒。
+    #[serde(with = "humantime_serde", default = "default_tunnel_register_spacing")]
+    pub tunnel_register_spacing: Duration,
+}
+
+/// 隧道条数的上限。每条隧道是一套独立的用户态协议栈和一个 WARP 账号；同一个
+/// IP 上同时在线的账号太多有被 Cloudflare 风控的可能，没有理由开得更多。
+pub(crate) const MAX_TUNNELS: usize = 16;
+
+fn default_tunnels() -> usize {
+    1
+}
+
+fn default_tunnel_register_spacing() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// `[warp] tunnel_select` 的取值：新连接分给哪一条隧道。
+///
+/// 两种方式都只在**健康**的隧道里选，已经建好的连接不会被挪动。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelSelect {
+    /// 分给最近 1 秒内新建连接（含还在建连中的）最少的那一条。要压低的是每条
+    /// 隧道每秒新建连接的数量，不是连接总数，所以按新建速率分，而不是按连接数。
+    #[default]
+    LeastNewConns,
+    /// 轮流分配。
+    RoundRobin,
+}
+
+/// `[health] reject_when` 的取值：什么情况下直接拒绝新连接。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectWhen {
+    /// 所有隧道都被判为不健康时拒绝（返回 SOCKS5 GeneralFailure，让客户端快速
+    /// 退避）。只要还有一条健康的，新连接就分给它。
+    #[default]
+    AllUnhealthy,
+    /// 不因为健康状态拒绝：所有隧道都不健康时仍然挑一条去试。探针目标自己不通
+    /// 而隧道其实能用的环境可以用它；代价是隧道真的断了时，客户端要等到拨号
+    /// 超时才知道。
+    Never,
 }
 
 fn default_true() -> bool {
@@ -332,6 +391,9 @@ impl Default for WarpConfig {
             tcp_buffer_size: default_tcp_buffer_size(),
             reserved_bytes: true,
             netstack_shards: 0,
+            tunnels: default_tunnels(),
+            tunnel_select: TunnelSelect::default(),
+            tunnel_register_spacing: default_tunnel_register_spacing(),
         }
     }
 }
@@ -363,6 +425,22 @@ pub struct HealthConfig {
     /// 留空则不做对照，直接按失败率判定（v0.4.6 的行为）。
     #[serde(default = "default_health_canary_hosts")]
     pub canary_hosts: Vec<String>,
+    /// 一条隧道连续多少轮探测失败，才停止给它分配新连接。默认 `2`。
+    ///
+    /// v0.6.0 及之前是 1：一轮失败就把服务判成不健康，到恢复动作做完、复查
+    /// 通过之前（约 7 秒）所有新连接都被拒绝，而这时已建立的连接往往还在正常
+    /// 收发。恢复动作不受这一项影响：第一轮失败照样立刻原地重连（见
+    /// `[recovery] reconnect_after`），只是重连期间不再拒绝新连接。设为 `1`
+    /// 回到原来的行为。
+    #[serde(default = "default_health_unhealthy_after")]
+    pub unhealthy_after: u8,
+    /// 什么情况下直接拒绝新连接，见 [`RejectWhen`]。
+    #[serde(default)]
+    pub reject_when: RejectWhen,
+}
+
+fn default_health_unhealthy_after() -> u8 {
+    2
 }
 
 fn default_health_confirm_delay() -> Duration {
@@ -400,6 +478,8 @@ impl Default for HealthConfig {
             min_successes: default_health_min_successes(),
             confirm_delay: default_health_confirm_delay(),
             canary_hosts: default_health_canary_hosts(),
+            unhealthy_after: default_health_unhealthy_after(),
+            reject_when: RejectWhen::default(),
         }
     }
 }
@@ -566,6 +646,13 @@ pub struct EgressConfig {
     /// 直接拒绝。两族都用的时候这一项不起作用。
     #[serde(default)]
     pub strict_family: bool,
+    /// 给每条隧道单独指定地址族，按隧道编号排列，取值和 `family` 相同。没写到的
+    /// 隧道用 `family`。例如 `["auto", "auto", "v4"]`：第 2 条只用 IPv4。
+    ///
+    /// 每条隧道是不同的账号，出口 IP 不同，Google 对它们的判断也可能不同：
+    /// `auto` 本来就是每条隧道各自按自己的检测结果选，这一项用来把某一条固定住。
+    #[serde(default)]
+    pub family_per_tunnel: Vec<FamilyMode>,
 }
 
 /// `[egress] family` 的取值。
@@ -576,12 +663,16 @@ pub enum FamilyMode {
     /// 两族都用。需要 `[reputation] enabled = true`，否则等同于 `dual`。
     #[default]
     Auto,
-    /// 两族都用：IPv6 优先，稍慢一点就并行试 IPv4，谁先连上用谁（v0.5.2 及之前
-    /// 的行为）。任意一族有问题都算出口有问题。
+    /// 两族都用：先拨这条隧道上最近成功率高的那一族（一开始是 IPv6），失败了
+    /// 或者迟迟连不上（`[limits] family_fallback_delay`）再拨另一族。任意一族
+    /// 有问题都算出口有问题。
     Dual,
-    /// 只用 IPv6：有 IPv6 地址的目标只走 IPv6，不会因为慢而退回 IPv4。
+    /// 只用 IPv6：有 IPv6 地址的目标只走 IPv6，不会因为慢而退回 IPv4。也可以
+    /// 写成 `v6`。
+    #[serde(alias = "v6")]
     Ipv6,
-    /// 只用 IPv4：有 IPv4 地址的目标只走 IPv4。
+    /// 只用 IPv4：有 IPv4 地址的目标只走 IPv4。也可以写成 `v4`。
+    #[serde(alias = "v4")]
     Ipv4,
 }
 
@@ -650,6 +741,16 @@ pub struct LimitsConfig {
     /// 相邻候选的错峰启动间隔。
     #[serde(with = "humantime_serde", default = "default_happy_eyeballs_delay")]
     pub happy_eyeballs_delay: Duration,
+    /// 两族都用时，先拨的那一族过了这么久还没连上，才开始拨另一族（先拨的那
+    /// 一族明确失败时不等）。默认 2 秒。
+    ///
+    /// v0.6.0 及之前另一族和同族的备选地址一样，只错开 `happy_eyeballs_delay`
+    /// （200ms）：握手稍慢一点，一个请求就在隧道里开出两条新连接。隧道丢握手包
+    /// 的时候所有握手都慢，新建连接的数量正好在最不该多的时候翻倍。2 秒让丢了
+    /// 一个握手包、靠 1 秒后的重传连上的请求不再触发另一族。设成和
+    /// `happy_eyeballs_delay` 一样就是原来的行为。
+    #[serde(with = "humantime_serde", default = "default_family_fallback_delay")]
+    pub family_fallback_delay: Duration,
     /// 单个目标最多尝试多少条 DNS 候选，防止恶意响应放大资源占用。
     #[serde(default = "default_max_dial_candidates")]
     pub max_dial_candidates: usize,
@@ -711,6 +812,10 @@ fn default_happy_eyeballs_delay() -> Duration {
     Duration::from_millis(200)
 }
 
+fn default_family_fallback_delay() -> Duration {
+    Duration::from_secs(2)
+}
+
 fn default_max_dial_candidates() -> usize {
     8
 }
@@ -731,6 +836,7 @@ impl Default for LimitsConfig {
             handshake_timeout: Duration::from_secs(10),
             connect_timeout: default_connect_timeout(),
             happy_eyeballs_delay: default_happy_eyeballs_delay(),
+            family_fallback_delay: default_family_fallback_delay(),
             max_dial_candidates: default_max_dial_candidates(),
             max_parallel_dials: default_max_parallel_dials(),
             idle_timeout: Duration::from_secs(300),
@@ -745,10 +851,12 @@ impl Default for LimitsConfig {
 /// DNS 解析策略
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsConfig {
+    /// 先问哪一处：
     /// "system"（默认，宿主 DNS，最快但泄漏域名）|
     /// "tunnel"（隧道内 UDP 拨 servers，更隐私，多一跳 RTT；带缓存后几乎无感）
     pub mode: DnsMode,
-    /// mode = "tunnel" 时使用的 DNS server 列表（IPv4:port）
+    /// 隧道内查询用的 DNS server 列表（IPv4:port）：`mode = "tunnel"` 时只问
+    /// 它们，`mode = "system"` 时是宿主 DNS 问不到之后的后备（见 `fallback`）。
     pub servers: Vec<SocketAddr>,
     /// 单次 DNS 查询超时
     #[serde(with = "humantime_serde")]
@@ -756,11 +864,33 @@ pub struct DnsConfig {
     /// 有界缓存 TTL；命中跳过 DNS 查询
     #[serde(with = "humantime_serde")]
     pub cache_ttl: Duration,
-    /// Negative cache TTL：解析失败（NXDOMAIN / 超时 / 无该 qtype 记录）后的短暂缓存
-    /// 时间。防止失败域名被反复打 DNS。建议很短（默认 5s），故意失败的客户端最多
-    /// 5s 后能恢复。
+    /// 服务器明确回答「没有」（域名不存在，或者没有这类记录）之后缓存多久。
+    /// 防止不存在的域名被反复查询。默认 5s。
+    ///
+    /// v0.6.0 及之前查询**失败**（超时之类）也按它缓存：本机 DNS 超时一次，同一个
+    /// 域名接下来 5 秒的请求都直接失败。现在查询失败按 `failure_ttl`。
     #[serde(with = "humantime_serde", default = "default_dns_negative_ttl")]
     pub negative_ttl: Duration,
+    /// 查询没有得到回答（超时、服务器报错，后备路径也问过了）之后，隔多久才
+    /// 再去查同一个域名。默认 1s；`0s` = 每个请求都重新查。
+    #[serde(with = "humantime_serde", default = "default_dns_failure_ttl")]
+    pub failure_ttl: Duration,
+    /// 查询没有得到回答时，缓存过期不超过这么久的结果继续用。默认 1h；`0s` 关闭。
+    ///
+    /// 解析器一阵一阵出问题时，已经解析出来过的域名不受影响。地址变了的站点
+    /// 在这期间可能连到旧地址——只在查询失败时才会用到过期的结果。
+    #[serde(with = "humantime_serde", default = "default_dns_stale_ttl")]
+    pub stale_ttl: Duration,
+    /// `mode = "system"` 时，宿主 DNS 问不到（或者 1 秒还没回答）是否改经隧道
+    /// 问 `servers`。默认 true。`mode = "tunnel"` 时没有作用：隧道里问不到也
+    /// 不会去问宿主 DNS。
+    ///
+    /// 宿主 DNS 明确回答「没有这个域名」不算问不到，不会再去问另一边（本机用
+    /// DNS 做屏蔽的不受影响）。例外是 Docker 镜像（glibc）和 macOS：那里宿主
+    /// DNS 拒绝查询时系统报的也是「没有这个域名」，分不出来，所以会再经隧道
+    /// 求证一次；要完全按宿主 DNS 的回答来，设 `fallback = false`。
+    #[serde(default = "default_dns_fallback")]
+    pub fallback: bool,
     /// DNS 缓存条目硬上限，避免客户端用随机域名让 HashMap 无界增长。
     #[serde(default = "default_dns_max_cache_entries")]
     pub max_cache_entries: usize,
@@ -768,6 +898,18 @@ pub struct DnsConfig {
 
 fn default_dns_negative_ttl() -> Duration {
     Duration::from_secs(5)
+}
+
+fn default_dns_failure_ttl() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn default_dns_stale_ttl() -> Duration {
+    Duration::from_secs(60 * 60)
+}
+
+fn default_dns_fallback() -> bool {
+    true
 }
 
 fn default_dns_max_cache_entries() -> usize {
@@ -789,6 +931,9 @@ impl Default for DnsConfig {
             timeout: Duration::from_secs(3),
             cache_ttl: Duration::from_secs(60),
             negative_ttl: default_dns_negative_ttl(),
+            failure_ttl: default_dns_failure_ttl(),
+            stale_ttl: default_dns_stale_ttl(),
+            fallback: default_dns_fallback(),
             max_cache_entries: default_dns_max_cache_entries(),
         }
     }
@@ -873,12 +1018,41 @@ impl Config {
         }
     }
 
-    /// 用户态 TCP 栈实际使用的分片数：配置了就用配置的，否则按并发上限推算。
+    /// 第 `index` 条隧道的地址族设置：`family_per_tunnel` 里写了就用它，否则用
+    /// `family`。
+    pub fn family_for_tunnel(&self, index: usize) -> FamilyMode {
+        self.egress
+            .family_per_tunnel
+            .get(index)
+            .copied()
+            .unwrap_or(self.egress.family)
+    }
+
+    /// 第 `index` 条隧道的账号目录。第 0 条就是数据目录本身（`account.json` 的
+    /// 位置和只有一条隧道时一样，旧版本读的也是它），其余在 `tN/` 下。
+    pub fn account_dir_for_tunnel(&self, index: usize) -> PathBuf {
+        match index {
+            0 => self.warp.data_dir.clone(),
+            n => self.warp.data_dir.join(format!("t{n}")),
+        }
+    }
+
+    /// 每条隧道的用户态 TCP 栈实际使用的分片数：配置了就用配置的，否则按并发
+    /// 上限推算。
+    ///
+    /// 多条隧道时每条隧道有自己的协议栈，连接在它们之间平分，所以按
+    /// 「并发上限 ÷ 隧道数」算，再留一倍余量：有隧道不健康时，它的那一份由其余
+    /// 几条分担。
     pub fn netstack_shards(&self) -> usize {
         match self.warp.netstack_shards {
-            0 => wireguard_netstack::netstack::shards_for_connections(
-                self.limits.max_concurrent_connections,
-            ),
+            0 => {
+                let limit = self.limits.max_concurrent_connections;
+                let per_tunnel = match self.warp.tunnels {
+                    0 | 1 => limit,
+                    tunnels => (limit.div_ceil(tunnels) * 2).min(limit),
+                };
+                wireguard_netstack::netstack::shards_for_connections(per_tunnel)
+            }
             shards => shards,
         }
     }
@@ -1037,6 +1211,21 @@ impl Config {
                 ));
             }
         }
+        if !(1..=MAX_TUNNELS).contains(&self.warp.tunnels) {
+            return Err(format!(
+                "[warp] tunnels = {} 超出 1..={MAX_TUNNELS}",
+                self.warp.tunnels
+            ));
+        }
+        if self.warp.tunnel_register_spacing > Duration::from_secs(60 * 60) {
+            return Err("[warp] tunnel_register_spacing 不能超过 1h".into());
+        }
+        if !(1..=10).contains(&self.health.unhealthy_after) {
+            return Err(format!(
+                "[health] unhealthy_after = {} 超出 1..=10",
+                self.health.unhealthy_after
+            ));
+        }
         if self.warp.netstack_shards > wireguard_netstack::netstack::MAX_SHARDS {
             return Err(format!(
                 "[warp] netstack_shards = {} 超出 0..={}（0 表示按并发上限自动选择）",
@@ -1162,6 +1351,9 @@ impl Config {
         }
         if self.limits.happy_eyeballs_delay.is_zero() {
             return Err("[limits] happy_eyeballs_delay 必须大于 0".into());
+        }
+        if self.limits.family_fallback_delay.is_zero() {
+            return Err("[limits] family_fallback_delay 必须大于 0".into());
         }
         if !(1..=32).contains(&self.limits.max_dial_candidates) {
             return Err("[limits] max_dial_candidates 必须在 1..=32".into());
@@ -1660,6 +1852,14 @@ mod adaptive_concurrency_tests {
         let mut cfg = Config::default();
         cfg.limits.max_concurrent_connections = 30_000;
         assert_eq!(cfg.netstack_shards(), 118);
+        // 多条隧道各有一个协议栈：按平分之后的连接数算，留一倍余量。
+        cfg.warp.tunnels = 3;
+        assert_eq!(cfg.netstack_shards(), 79);
+        cfg.warp.tunnels = 2;
+        assert_eq!(cfg.netstack_shards(), 118);
+        cfg.warp.tunnels = 16;
+        assert_eq!(cfg.netstack_shards(), 15);
+        cfg.warp.tunnels = 1;
         cfg.limits.max_concurrent_connections = 16_384;
         assert_eq!(cfg.netstack_shards(), 64);
         cfg.limits.max_concurrent_connections = 100;
@@ -1797,7 +1997,151 @@ mod adaptive_concurrency_tests {
                 (FamilyMode::Auto, false),
                 "{path}：示例里的 [egress] 应与默认值一致"
             );
+            // 多隧道相关的示例值也都是默认值：照抄示例仍然是一条隧道。
+            let warp = WarpConfig::default();
+            let health = HealthConfig::default();
+            assert_eq!(
+                (
+                    cfg.warp.tunnels,
+                    cfg.warp.tunnel_select,
+                    cfg.warp.tunnel_register_spacing,
+                    cfg.health.unhealthy_after,
+                    cfg.health.reject_when,
+                    cfg.limits.family_fallback_delay,
+                    cfg.egress.family_per_tunnel.len(),
+                ),
+                (
+                    1,
+                    warp.tunnel_select,
+                    warp.tunnel_register_spacing,
+                    health.unhealthy_after,
+                    health.reject_when,
+                    limits.family_fallback_delay,
+                    0,
+                ),
+                "{path}"
+            );
+            let dns = DnsConfig::default();
+            assert_eq!(
+                (
+                    cfg.dns.mode,
+                    cfg.dns.fallback,
+                    cfg.dns.negative_ttl,
+                    cfg.dns.failure_ttl,
+                    cfg.dns.stale_ttl,
+                    cfg.dns.timeout,
+                ),
+                (
+                    dns.mode,
+                    dns.fallback,
+                    dns.negative_ttl,
+                    dns.failure_ttl,
+                    dns.stale_ttl,
+                    dns.timeout,
+                ),
+                "{path}：示例里的 [dns] 应与默认值一致"
+            );
+            assert_eq!(cfg.dns.servers, dns.servers, "{path}");
         }
+    }
+
+    /// 多隧道的配置项：不写就是一条隧道；文档里的示例能解析；越界的值被拒绝。
+    #[test]
+    fn multi_tunnel_settings() {
+        let cfg = load_with("", GIB);
+        assert_eq!(cfg.warp.tunnels, 1);
+        assert_eq!(cfg.warp.tunnel_select, TunnelSelect::LeastNewConns);
+        assert_eq!(cfg.health.unhealthy_after, 2);
+        assert_eq!(cfg.health.reject_when, RejectWhen::AllUnhealthy);
+        assert_eq!(cfg.limits.family_fallback_delay, Duration::from_secs(2));
+        assert!(cfg.egress.family_per_tunnel.is_empty());
+        assert_eq!(cfg.family_for_tunnel(0), FamilyMode::Auto);
+
+        let cfg = load_with(
+            r#"
+            [warp]
+            tunnels = 3
+            tunnel_select = "least_new_conns"
+
+            [health]
+            unhealthy_after = 2
+            reject_when = "all_unhealthy"
+
+            [egress]
+            family = "dual"
+            family_per_tunnel = ["auto", "auto", "v4"]
+            "#,
+            GIB,
+        );
+        cfg.validate_with(false, false).expect("文档里的示例");
+        assert_eq!(cfg.warp.tunnels, 3);
+        assert_eq!(cfg.family_for_tunnel(0), FamilyMode::Auto);
+        assert_eq!(cfg.family_for_tunnel(2), FamilyMode::Ipv4);
+        assert_eq!(
+            cfg.family_for_tunnel(3),
+            FamilyMode::Dual,
+            "没写到的隧道用 [egress] family"
+        );
+
+        let cfg = load_with(
+            "[warp]\ntunnel_select = \"round_robin\"\n[health]\nreject_when = \"never\"\n",
+            GIB,
+        );
+        assert_eq!(cfg.warp.tunnel_select, TunnelSelect::RoundRobin);
+        assert_eq!(cfg.health.reject_when, RejectWhen::Never);
+
+        // 改回一条隧道时 family_per_tunnel 可以原样留着：多出来的几项不算错。
+        let cfg = load_with(
+            "[warp]\ntunnels = 1\n[egress]\nfamily_per_tunnel = [\"auto\", \"auto\", \"v4\"]\n",
+            GIB,
+        );
+        cfg.validate_with(false, false).expect("回滚到一条隧道");
+
+        for (toml, needle) in [
+            ("[warp]\ntunnels = 0\n", "tunnels"),
+            ("[warp]\ntunnels = 17\n", "tunnels"),
+            ("[health]\nunhealthy_after = 0\n", "unhealthy_after"),
+            (
+                "[limits]\nfamily_fallback_delay = \"0s\"\n",
+                "family_fallback_delay",
+            ),
+        ] {
+            let error = load_with(toml, GIB)
+                .validate_with(false, false)
+                .unwrap_err();
+            assert!(error.contains(needle), "{toml:?}: {error}");
+        }
+        for toml in [
+            "[warp]\ntunnel_select = \"fastest\"\n",
+            "[health]\nreject_when = \"sometimes\"\n",
+            "[egress]\nfamily_per_tunnel = [\"auto\", \"ipv5\"]\n",
+        ] {
+            assert!(
+                Config::from_user_sources(Figment::new().merge(Toml::string(toml)), Some(GIB))
+                    .is_err(),
+                "{toml:?} 应当被拒绝"
+            );
+        }
+    }
+
+    /// 第 0 条隧道的账号就是数据目录下原来那个 `account.json`：只有一条隧道时
+    /// 文件位置不变，旧版本也能直接读。
+    #[test]
+    fn tunnel_zero_keeps_the_original_account_location() {
+        let mut cfg = Config::default();
+        cfg.warp.data_dir = PathBuf::from("/var/lib/warp-rust");
+        assert_eq!(
+            cfg.account_dir_for_tunnel(0),
+            PathBuf::from("/var/lib/warp-rust")
+        );
+        assert_eq!(
+            cfg.account_dir_for_tunnel(1),
+            PathBuf::from("/var/lib/warp-rust/t1")
+        );
+        assert_eq!(
+            cfg.account_dir_for_tunnel(2),
+            PathBuf::from("/var/lib/warp-rust/t2")
+        );
     }
 
     /// `[egress]`：不写就是自动；四个取值都认；写错了要报错而不是悄悄当成默认值。
@@ -1812,6 +2156,9 @@ mod adaptive_concurrency_tests {
             ("dual", FamilyMode::Dual),
             ("ipv6", FamilyMode::Ipv6),
             ("ipv4", FamilyMode::Ipv4),
+            // v0.7.0 起也接受短写法。
+            ("v6", FamilyMode::Ipv6),
+            ("v4", FamilyMode::Ipv4),
         ] {
             let cfg = load_with(&format!("[egress]\nfamily = \"{value}\"\n"), GIB);
             assert_eq!(cfg.egress.family, expected, "{value}");
@@ -1824,7 +2171,7 @@ mod adaptive_concurrency_tests {
         assert_eq!(cfg.egress.family, FamilyMode::Ipv6);
         assert!(cfg.egress.strict_family);
 
-        for bad in ["v6", "IPv6", "ipv6_only", "6", ""] {
+        for bad in ["IPv6", "ipv6_only", "6", ""] {
             let toml = format!("[egress]\nfamily = \"{bad}\"\n");
             assert!(
                 Config::from_user_sources(Figment::new().merge(Toml::string(&toml)), Some(GIB))
