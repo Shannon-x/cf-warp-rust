@@ -21,7 +21,7 @@ jobs:
     # 死锁 / 卡死的测试不设上限会一直占着 runner 直到 6 小时默认超时。
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -111,7 +111,7 @@ jobs:
       # 与 Cargo.toml 的 rust-version 保持一致。stable job 不会发现「用了 1.100
       # 之后才稳定的 API」这类回退，必须单独钉住版本编译一次。
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100
+        uses: dtolnay/rust-toolchain@1.120
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
