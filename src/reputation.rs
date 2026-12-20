@@ -21,6 +21,8 @@
 //! - 状态码 `429` → 被标记；
 //! - `403` / `503` 且正文里出现那句提示语 → 被标记；
 //! - 跳转到 `google.com.hk` / `google.cn` → 被当成中国大陆 IP（见下一节）；
+//! - Google 把出口判到 `[reputation] flag_countries` 里的国家（默认俄罗斯、
+//!   伊朗）→ 被标记，换 IP（见「被判到指定国家」一节）；
 //! - `200`、跳转到别处（同意页、其他地区域名）→ 干净；
 //! - 其余（连不上、TLS 失败、超时、5xx）→ **无法判断**，不当作被标记。
 //!
@@ -45,6 +47,22 @@
 //! 判定为「中国大陆」的依据是跳转目标的**主机名**是 `google.com.hk` /
 //! `google.cn`（或其子域名），或者跳转地址里带有 `pref=hkredirect`。其他国家的
 //! 地区域名（`google.de` 之类）不算。
+//!
+//! # 被判到指定国家（俄罗斯、伊朗）
+//!
+//! WARP 出口是很多人共用的地址池。Cloudflare 自己的 `cdn-cgi/trace` 会报
+//! `loc=US`，但 Google 按地址的实际使用人群给它定位，常把美国机器上的 WARP
+//! 出口判成俄罗斯或伊朗，Gemini、AI Studio、Antigravity 随之报「所在地区不受
+//! 支持」。这类判定既不弹人机验证，也不跳转，只会体现在页面里。
+//!
+//! 默认多探一个 `https://policies.google.com/terms?hl=en`：未登录时这页会写
+//! 「Country version: <国家>」，就是 Google 按 IP 给出的判定。国家名落在
+//! `[reputation] flag_countries` 里（默认 `["Russia", "Iran"]`，不分大小写）
+//! 即判为被标记，走和人机验证一样的换 IP 流程。另外，跳转到 `google.ru` /
+//! `google.co.ir` 之类这些国家的 Google 域名同样算被标记。
+//!
+//! 这一页有几百 KB，国家名在比较靠后的位置，所以只对它放宽读取上限，并且读到
+//! 国家名就停。其他国家（包括所有非美国的国家）不受影响。
 //!
 //! 换 IP 对这种情况不一定有用：Cloudflare 让 WARP 出口 IP 的地理位置跟随本机
 //! 的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都还是同一类
@@ -86,6 +104,25 @@ const BLOCK_PHRASE: &str = "detected unusual traffic";
 
 /// Google 把中国大陆访问者引去的域名。
 const CHINA_REDIRECT_DOMAINS: [&str; 2] = ["google.com.hk", "google.cn"];
+
+/// `policies.google.com/terms` 页面里 Google 按 IP 给出的国家判定，紧跟在这段
+/// 文字后面，直到下一个 `<`。
+const COUNTRY_MARKER: &str = "Country version:</a>";
+
+/// 为了读到 [`COUNTRY_MARKER`]，对 `policies.google.com` 放宽的读取上限。
+const COUNTRY_SCAN_LIMIT: usize = 1024 * 1024;
+
+/// 读到 [`COUNTRY_MARKER`] 之后再多读这么多字节，保证国家名完整。
+const COUNTRY_TAIL_BYTES: usize = 256;
+
+/// 被判到这些国家时，跳转目标的 Google 域名（`flag_countries` 默认值对应的那几个）。
+fn country_redirect_domains(country: &str) -> &'static [&'static str] {
+    match country.to_ascii_lowercase().as_str() {
+        "russia" => &["google.ru"],
+        "iran" => &["google.co.ir", "google.ir"],
+        _ => &[],
+    }
+}
 
 /// 「大陆 → 香港」跳转地址里的标记参数。
 const CHINA_REDIRECT_MARKER: &str = "pref=hkredirect";
@@ -244,6 +281,8 @@ impl ProbeUrl {
 pub struct HttpResponse {
     pub status: u16,
     pub location: Option<String>,
+    /// 页面里 Google 按 IP 给出的国家（`Country version: ...`），没有则为 `None`。
+    pub country: Option<String>,
     /// 正文开头（有上限），按 UTF-8 宽松解码。
     pub body: String,
 }
@@ -281,10 +320,51 @@ pub fn classify(response: &HttpResponse) -> Verdict {
 /// 按配置归类：关掉地区检测时，「被当成中国大陆 IP」的跳转和其他地区域名跳转
 /// 一样不算问题。
 fn classify_for(response: &HttpResponse, cfg: &ReputationConfig) -> Verdict {
+    if let Some(verdict) = flagged_country(response, &cfg.flag_countries) {
+        return verdict;
+    }
     match classify(response) {
         Verdict::ChinaRegion(_) if !cfg.detect_cn_region => Verdict::Clean,
         verdict => verdict,
     }
+}
+
+/// Google 把出口判到了 `countries` 里的某个国家：页面写明的国家，或者跳转到
+/// 那个国家的 Google 域名。纯函数。
+pub fn flagged_country(response: &HttpResponse, countries: &[String]) -> Option<Verdict> {
+    if let Some(found) = response.country.as_deref() {
+        if let Some(country) = countries
+            .iter()
+            .find(|c| c.trim().eq_ignore_ascii_case(found.trim()))
+        {
+            return Some(Verdict::Flagged(format!("Google 把出口判到 {country}")));
+        }
+    }
+    let location = response.location.as_deref()?.trim().to_ascii_lowercase();
+    let host = location_host(&location)?;
+    countries.iter().find_map(|country| {
+        country_redirect_domains(country.trim())
+            .iter()
+            .any(|domain| {
+                host.strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+            })
+            .then(|| {
+                Verdict::Flagged(format!(
+                    "跳转到 {}（Google 把出口判到 {country}）",
+                    shorten(&location, MAX_LOGGED_LOCATION_CHARS)
+                ))
+            })
+    })
+}
+
+/// 从页面里取出 [`COUNTRY_MARKER`] 后面的国家名。
+fn parse_country(body: &[u8]) -> Option<String> {
+    let start = find_subslice(body, COUNTRY_MARKER.as_bytes())? + COUNTRY_MARKER.len();
+    let rest = &body[start..];
+    let end = rest.iter().position(|b| *b == b'<')?;
+    let name = String::from_utf8_lossy(&rest[..end]).trim().to_owned();
+    (!name.is_empty() && name.len() <= 64).then_some(name)
 }
 
 /// 取跳转地址里的主机名（不含端口）。入参须已转成小写；相对地址没有主机名。
@@ -381,6 +461,7 @@ async fn http_get<S>(
     host: &str,
     path: &str,
     user_agent: &str,
+    max_bytes: usize,
 ) -> std::io::Result<HttpResponse>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -402,14 +483,30 @@ where
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
     let mut content_length: Option<usize> = None;
+    // 只在放宽了上限的请求里找国家名；`scanned` 之前的部分已经找过。
+    let wants_country = max_bytes > MAX_RESPONSE_BYTES;
+    let mut scanned = 0usize;
+    let mut marker_at: Option<usize> = None;
     loop {
         if let Some(end) = header_end {
             let body_len = raw.len() - end;
             if content_length.is_some_and(|expected| body_len >= expected) {
                 break;
             }
+            if wants_country && marker_at.is_none() {
+                let from = scanned.max(end);
+                if let Some(pos) = find_subslice(&raw[from..], COUNTRY_MARKER.as_bytes()) {
+                    marker_at = Some(from + pos);
+                }
+                scanned = raw.len().saturating_sub(COUNTRY_MARKER.len());
+            }
+            if marker_at
+                .is_some_and(|at| raw.len() >= at + COUNTRY_MARKER.len() + COUNTRY_TAIL_BYTES)
+            {
+                break;
+            }
         }
-        if raw.len() >= MAX_RESPONSE_BYTES {
+        if raw.len() >= max_bytes {
             break;
         }
         let n = match stream.read(&mut chunk).await {
@@ -445,10 +542,15 @@ where
             "malformed HTTP status line",
         )
     })?;
+    let body = &raw[header_end..];
+    let country = wants_country.then(|| parse_country(body)).flatten();
+    // 判定只需要正文开头；放宽上限读进来的其余部分不保留。
+    let body = &body[..body.len().min(MAX_RESPONSE_BYTES)];
     Ok(HttpResponse {
         status,
         location: header_value(head, "location"),
-        body: String::from_utf8_lossy(&raw[header_end..]).into_owned(),
+        country,
+        body: String::from_utf8_lossy(body).into_owned(),
     })
 }
 
@@ -540,7 +642,13 @@ async fn fetch(
             .connect(server_name, stream)
             .await
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
-        http_get(&mut tls, &url.host, path, user_agent)
+        // 只有 policies.google.com 需要往后读到国家名；其他页面照旧只读开头。
+        let max_bytes = if url.host == "policies.google.com" {
+            COUNTRY_SCAN_LIMIT
+        } else {
+            MAX_RESPONSE_BYTES
+        };
+        http_get(&mut tls, &url.host, path, user_agent, max_bytes)
             .await
             .map_err(|e| format!("HTTP exchange failed: {e}"))
     };
@@ -860,8 +968,71 @@ mod tests {
         HttpResponse {
             status,
             location: location.map(str::to_owned),
+            country: None,
             body: body.to_owned(),
         }
+    }
+
+    fn defaults() -> Vec<String> {
+        crate::config::ReputationConfig::default().flag_countries
+    }
+
+    #[test]
+    fn country_from_policies_page_is_flagged() {
+        let page = b"<p><a href=\"#footnote-country-version\">Country version:</a> Russia</p><h2>";
+        assert_eq!(parse_country(page).as_deref(), Some("Russia"));
+        let mut r = response(200, None, "");
+        r.country = parse_country(page);
+        assert!(matches!(
+            flagged_country(&r, &defaults()),
+            Some(Verdict::Flagged(_))
+        ));
+        r.country = Some("iran".into());
+        assert!(matches!(
+            flagged_country(&r, &defaults()),
+            Some(Verdict::Flagged(_))
+        ));
+    }
+
+    #[test]
+    fn other_countries_are_not_flagged() {
+        for c in ["United States", "Germany", "Japan", "China"] {
+            let mut r = response(200, None, "");
+            r.country = Some(c.into());
+            assert_eq!(flagged_country(&r, &defaults()), None, "{c}");
+        }
+        let mut r = response(200, None, "");
+        r.country = Some("Russia".into());
+        assert_eq!(
+            flagged_country(&r, &[]),
+            None,
+            "empty list disables the check"
+        );
+    }
+
+    #[test]
+    fn redirect_to_russian_or_iranian_google_is_flagged() {
+        let ru = response(302, Some("https://www.google.ru/?gws_rd=cr"), "");
+        assert!(matches!(
+            flagged_country(&ru, &defaults()),
+            Some(Verdict::Flagged(_))
+        ));
+        let ir = response(302, Some("https://www.google.co.ir/"), "");
+        assert!(matches!(
+            flagged_country(&ir, &defaults()),
+            Some(Verdict::Flagged(_))
+        ));
+        let lookalike = response(302, Some("https://notgoogle.ru/"), "");
+        assert_eq!(flagged_country(&lookalike, &defaults()), None);
+        let de = response(302, Some("https://www.google.de/"), "");
+        assert_eq!(flagged_country(&de, &defaults()), None);
+    }
+
+    #[test]
+    fn parse_country_needs_marker_and_closing_tag() {
+        assert_eq!(parse_country(b"no marker here"), None);
+        assert_eq!(parse_country(b"Country version:</a> United States"), None);
+        assert_eq!(parse_country(b"Country version:</a>   </p>"), None);
     }
 
     const SORRY_BODY: &str = "<html><body>Our systems have detected unusual traffic from your \
@@ -1153,7 +1324,14 @@ mod tests {
             .iter()
             .map(|raw| ProbeUrl::parse(raw).unwrap().label())
             .collect();
-        assert_eq!(labels, ["www.google.com/", "www.google.com/search"]);
+        assert_eq!(
+            labels,
+            [
+                "www.google.com/",
+                "www.google.com/search",
+                "policies.google.com/terms"
+            ]
+        );
 
         let custom = ProbeUrl::parse("https://example.com:8443/x").unwrap();
         assert_eq!(custom.port, 8443);
@@ -1195,6 +1373,7 @@ mod tests {
             "www.google.com",
             "/search?q=weather",
             "test-agent",
+            MAX_RESPONSE_BYTES,
         )
         .await;
         (result, server_task.await.unwrap())

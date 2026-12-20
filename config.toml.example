@@ -89,7 +89,7 @@ timeout = "10s"                    # 单次探测超时
 # 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词。
 # v0.5.2：默认同时探首页和搜索页——Google 对两者的拦截是分开判断的，
 # 出现过首页要求人机验证而搜索页正常的情况。
-urls = ["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en"]
+urls = ["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en", "https://policies.google.com/terms?hl=en"]
 max_candidates_per_rotation = 4    # 每轮最多尝试几个候选账户
 rotation_cooldown = "5m"           # 两轮换 IP 的最小间隔；失败时翻倍，封顶 1h
 max_rotations_per_hour = 4         # 每小时最多几轮
@@ -104,6 +104,8 @@ detect_cn_region = true
 # 时换多少个账户都没用，这个上限防止白白注册账户。
 cn_region_give_up_after = 3
 cn_region_pause = "12h"
+# Google 把出口判到这些国家（policies.google.com 页面上的 Country version）时换 IP。留空即关闭。
+flag_countries = ["Russia", "Iran"]
 
 [egress]
 # v0.5.3：新连接走 WARP 的 IPv4 出口还是 IPv6 出口。这是两个不同的 IP，Google 对

@@ -557,6 +557,15 @@ pub struct ReputationConfig {
         default = "default_reputation_cn_region_pause"
     )]
     pub cn_region_pause: Duration,
+    /// Google 把出口判到这些国家时（`policies.google.com/terms` 页面上的
+    /// 「Country version」，或跳转到这些国家的 Google 域名），按被标记处理并换
+    /// IP。国家名用英文，与 Google 页面上的写法一致，不分大小写。留空即关闭。
+    #[serde(default = "default_reputation_flag_countries")]
+    pub flag_countries: Vec<String>,
+}
+
+fn default_reputation_flag_countries() -> Vec<String> {
+    vec!["Russia".to_owned(), "Iran".to_owned()]
 }
 
 fn default_reputation_check_interval() -> Duration {
@@ -581,6 +590,8 @@ fn default_reputation_urls() -> Vec<String> {
     vec![
         "https://www.google.com/".to_owned(),
         "https://www.google.com/search?q={q}&hl=en".to_owned(),
+        // 未登录时这页写着 Google 按 IP 给出的国家，用来发现被判到俄罗斯、伊朗。
+        "https://policies.google.com/terms?hl=en".to_owned(),
     ]
 }
 
@@ -627,6 +638,7 @@ impl Default for ReputationConfig {
             detect_cn_region: true,
             cn_region_give_up_after: default_reputation_cn_region_give_up_after(),
             cn_region_pause: default_reputation_cn_region_pause(),
+            flag_countries: default_reputation_flag_countries(),
         }
     }
 }
