@@ -3,6 +3,24 @@
 本项目的所有重要变更记录于此。版本遵循语义化版本（SemVer）。
 日期格式为 `YYYY-MM-DD`。
 
+## [0.7.1] - 2026-12-20
+
+### 新增：Google 把出口判到俄罗斯、伊朗时换 IP（`[reputation] flag_countries`）
+
+WARP 出口是很多人共用的地址池，Cloudflare 的 `cdn-cgi/trace` 报 `loc=US`，
+Google 却常把它判成俄罗斯或伊朗，Gemini、AI Studio、Antigravity 随之报地区不受
+支持。以前的检测只认人机验证和「被当成中国大陆」，这类判定一律当作干净，所以
+从不换 IP。
+
+- 默认多探 `https://policies.google.com/terms?hl=en`，读页面上 Google 按 IP 给出的
+  「Country version」。国家在 `flag_countries`（默认 `["Russia", "Iran"]`，不分大小
+  写）里就按被标记处理，走和人机验证一样的换 IP 流程。留空即关闭。
+- 跳转到 `google.ru`、`google.co.ir` 同样算被标记。
+- 其他国家（包括所有非美国的国家）不受影响。
+- 这一页有几百 KB，只对 `policies.google.com` 放宽读取上限（1 MB），读到国家名就停；
+  保留的正文仍只有开头 64 KB。
+- 自定义了 `[reputation] urls` 的配置需要自己加上这个地址才会检测国家。
+
 ## [0.7.0] - 2026-12-14
 
 ### 新增：多条隧道分担新连接（`[warp] tunnels`）
