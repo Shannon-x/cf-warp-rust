@@ -105,7 +105,7 @@ detect_cn_region = true
 cn_region_give_up_after = 3
 cn_region_pause = "12h"
 # Google 把出口判到这些国家（policies.google.com 页面上的 Country version）时换 IP。留空即关闭。
-flag_countries = ["Russia", "Iran"]
+flag_countries = ["Russia", "Iran", "China"]
 
 [egress]
 # v0.5.3：新连接走 WARP 的 IPv4 出口还是 IPv6 出口。这是两个不同的 IP，Google 对

@@ -3,6 +3,25 @@
 本项目的所有重要变更记录于此。版本遵循语义化版本（SemVer）。
 日期格式为 `YYYY-MM-DD`。
 
+## [0.7.2] - 2026-12-21
+
+### 修复：IPv4 出口被 Google 判错地区、IPv6 正常时不换 IP
+
+`[egress] family = "auto"` 时，一族出口被 Google 标记、另一族正常，程序就只用正常
+的那一族，并且只按它判断要不要换 IP。可是目标给的是 IPv4 地址时（上游代理常先把
+域名解析成 IPv4 再交过来），连接照样从 IPv4 出口出去，于是这部分流量一直被判到
+俄罗斯、伊朗，程序却认为出口正常、从不换 IP。
+
+- `auto` 且非严格模式下，只用 IPv6 时 IPv4 出口被标记（人机验证，或判到
+  `flag_countries` 里的国家）也换 IP。
+- 严格模式（`strict_family = true`）不拨另一族，行为不变；地区问题（跳转到
+  google.cn）仍按原规则只看在用的那一族。
+
+### 变更：`flag_countries` 默认加上 China
+
+Google 条款页把出口判成「China」时，Gemini 等服务同样不可用。默认值改为
+`["Russia", "Iran", "China"]`。配置里自己写了 `flag_countries` 的不受影响。
+
 ## [0.7.1] - 2026-12-20
 
 ### 新增：Google 把出口判到俄罗斯、伊朗时换 IP（`[reputation] flag_countries`）

@@ -992,11 +992,16 @@ mod tests {
             flagged_country(&r, &defaults()),
             Some(Verdict::Flagged(_))
         ));
+        r.country = Some("China".into());
+        assert!(matches!(
+            flagged_country(&r, &defaults()),
+            Some(Verdict::Flagged(_))
+        ));
     }
 
     #[test]
     fn other_countries_are_not_flagged() {
-        for c in ["United States", "Germany", "Japan", "China"] {
+        for c in ["United States", "Germany", "Japan", "Hong Kong"] {
             let mut r = response(200, None, "");
             r.country = Some(c.into());
             assert_eq!(flagged_country(&r, &defaults()), None, "{c}");

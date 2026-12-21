@@ -471,6 +471,17 @@ fn judge(mode: FamilyMode, strict: bool, policy: FamilyPolicy, check: &ExitCheck
     match policy {
         FamilyPolicy::Only(Family::V4) => check.v4.clone(),
         FamilyPolicy::Only(Family::V6) => match &check.v6 {
+            // `auto` 只挑了 IPv6，但目标给的是 IPv4 地址时（上游代理常先把域名解析成
+            // IPv4 再交过来）连接照样从 IPv4 出口出去。IPv4 出口被 Google 标记（拦截，
+            // 或判到 `flag_countries` 里的国家）时，光看 IPv6 正常就不换 IP，这部分
+            // 连接会一直被判错地区，所以这时也要换。地区问题（`ChinaRegion`）换 IP
+            // 多半换不掉，仍按原来的规则只看 IPv6。
+            Some(_) if mode == FamilyMode::Auto
+                && !strict
+                && matches!(check.v4, Verdict::Flagged(_)) =>
+            {
+                check.v4.clone()
+            }
             Some(verdict) => verdict.clone(),
             None if strict => Verdict::Inconclusive("隧道没有 IPv6 地址".into()),
             // 隧道没有 IPv6 出口时，流量实际走的是 IPv4。
@@ -882,6 +893,22 @@ mod tests {
         assert_eq!(seen.verdict, Verdict::Clean, "在用的 IPv6 正常，不该换 IP");
         assert!(!seen.recheck_soon);
         assert_eq!(selector.policy(), FamilyPolicy::Only(Family::V6));
+    }
+
+    /// 现场的情形（12 月 21 日 loshome166）：IPv4 出口被 Google 判到俄罗斯，IPv6
+    /// 正常。上游代理把域名解析成 IPv4 地址再交过来，这些连接照样走 IPv4 出口，
+    /// 所以要换 IP，不能只看 IPv6。
+    #[test]
+    fn auto_rotates_when_ipv4_is_flagged_even_if_ipv6_is_clean() {
+        let auto = selector(FamilyMode::Auto, false);
+        let seen = auto.observe(&check(flagged("IPv4"), clean()));
+        assert_eq!(seen.policy, FamilyPolicy::Only(Family::V6));
+        assert_eq!(seen.verdict, flagged("IPv4"));
+
+        // 严格模式下 IPv4 地址的目标根本不拨，IPv4 出口不在用，不必换。
+        let strict = selector(FamilyMode::Auto, true);
+        let seen = strict.observe(&check(flagged("IPv4"), clean()));
+        assert_eq!(seen.verdict, Verdict::Clean);
     }
 
     #[test]

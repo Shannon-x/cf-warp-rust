@@ -565,7 +565,7 @@ pub struct ReputationConfig {
 }
 
 fn default_reputation_flag_countries() -> Vec<String> {
-    vec!["Russia".to_owned(), "Iran".to_owned()]
+    vec!["Russia".to_owned(), "Iran".to_owned(), "China".to_owned()]
 }
 
 fn default_reputation_check_interval() -> Duration {
