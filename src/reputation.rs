@@ -22,7 +22,8 @@
 //! - `403` / `503` 且正文里出现那句提示语 → 被标记；
 //! - 跳转到 `google.com.hk` / `google.cn` → 被当成中国大陆 IP（见下一节）；
 //! - Google 把出口判到 `[reputation] flag_countries` 里的国家（默认俄罗斯、
-//!   伊朗）→ 被标记，换 IP（见「被判到指定国家」一节）；
+//!   伊朗、中国）→ 俄罗斯、伊朗算被标记，换 IP；中国算「被当成中国大陆 IP」，
+//!   走地区规则（见「被判到指定国家」一节）；
 //! - `200`、跳转到别处（同意页、其他地区域名）→ 干净；
 //! - 其余（连不上、TLS 失败、超时、5xx）→ **无法判断**，不当作被标记。
 //!
@@ -320,12 +321,28 @@ pub fn classify(response: &HttpResponse) -> Verdict {
 /// 按配置归类：关掉地区检测时，「被当成中国大陆 IP」的跳转和其他地区域名跳转
 /// 一样不算问题。
 fn classify_for(response: &HttpResponse, cfg: &ReputationConfig) -> Verdict {
-    if let Some(verdict) = flagged_country(response, &cfg.flag_countries) {
-        return verdict;
-    }
-    match classify(response) {
+    let verdict =
+        flagged_country(response, &cfg.flag_countries).unwrap_or_else(|| classify(response));
+    match verdict {
         Verdict::ChinaRegion(_) if !cfg.detect_cn_region => Verdict::Clean,
         verdict => verdict,
+    }
+}
+
+/// 判到中国大陆是地区问题，不是这个 IP 被标记：Cloudflare 的 WARP 出口按机房分池，
+/// 同一机房的新账号拿到的还是同一池地址，换号换不掉（新加坡 SIN 的 IPv4 池就整体
+/// 被 Google 判成中国）。归成 [`Verdict::ChinaRegion`]，交给地区止损和「只看在用
+/// 那一族」的规则处理，而不是当成被标记无限换号。
+fn is_china(country: &str) -> bool {
+    let c = country.trim();
+    c.eq_ignore_ascii_case("China") || c.eq_ignore_ascii_case("Mainland China")
+}
+
+fn country_verdict(country: &str, reason: String) -> Verdict {
+    if is_china(country) {
+        Verdict::ChinaRegion(reason)
+    } else {
+        Verdict::Flagged(reason)
     }
 }
 
@@ -337,7 +354,10 @@ pub fn flagged_country(response: &HttpResponse, countries: &[String]) -> Option<
             .iter()
             .find(|c| c.trim().eq_ignore_ascii_case(found.trim()))
         {
-            return Some(Verdict::Flagged(format!("Google 把出口判到 {country}")));
+            return Some(country_verdict(
+                country,
+                format!("Google 把出口判到 {country}"),
+            ));
         }
     }
     let location = response.location.as_deref()?.trim().to_ascii_lowercase();
@@ -350,10 +370,13 @@ pub fn flagged_country(response: &HttpResponse, countries: &[String]) -> Option<
                     .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
             })
             .then(|| {
-                Verdict::Flagged(format!(
-                    "跳转到 {}（Google 把出口判到 {country}）",
-                    shorten(&location, MAX_LOGGED_LOCATION_CHARS)
-                ))
+                country_verdict(
+                    country,
+                    format!(
+                        "跳转到 {}（Google 把出口判到 {country}）",
+                        shorten(&location, MAX_LOGGED_LOCATION_CHARS)
+                    ),
+                )
             })
     })
 }
@@ -993,10 +1016,27 @@ mod tests {
             Some(Verdict::Flagged(_))
         ));
         r.country = Some("China".into());
-        assert!(matches!(
-            flagged_country(&r, &defaults()),
-            Some(Verdict::Flagged(_))
-        ));
+        assert!(
+            matches!(
+                flagged_country(&r, &defaults()),
+                Some(Verdict::ChinaRegion(_))
+            ),
+            "判到中国是地区问题，不按被标记换号"
+        );
+    }
+
+    #[test]
+    fn china_country_follows_region_rules() {
+        let mut cfg = ReputationConfig::default();
+        let mut r = response(200, None, "");
+        r.country = Some(" china ".into());
+        assert!(matches!(classify_for(&r, &cfg), Verdict::ChinaRegion(_)));
+        // 关掉地区检测时和 google.com.hk 跳转一样不算问题。
+        cfg.detect_cn_region = false;
+        assert_eq!(classify_for(&r, &cfg), Verdict::Clean);
+        // 俄罗斯、伊朗仍然是被标记，照旧换号。
+        r.country = Some("Russia".into());
+        assert!(matches!(classify_for(&r, &cfg), Verdict::Flagged(_)));
     }
 
     #[test]

@@ -3,6 +3,23 @@
 本项目的所有重要变更记录于此。版本遵循语义化版本（SemVer）。
 日期格式为 `YYYY-MM-DD`。
 
+## [Unreleased]
+
+### 修复：判到中国时无限换号
+
+0.7.2 把 China 加进 `flag_countries` 后，条款页写「Country version: China」被当成
+「被标记」，走普通换 IP 流程，绕过了地区止损（`cn_region_give_up_after` /
+`cn_region_pause`），也绕过了「地区问题只看在用那一族」的规则。新加坡机房（SIN）
+的 WARP IPv4 出口池整体被 Google 判成中国：用官方接口新注册账号、内核 WireGuard
+直连，拿到的 IPv4 出口（Cloudflare 自己的地理位置表写的是新加坡）照样被判中国，
+IPv6 判新加坡。换号换不掉，程序却每轮注册 4 个新账号再删掉。
+
+- 条款页或跳转判到中国，现在归为「被当成中国大陆 IP」，和跳转到 google.com.hk
+  一样处理：IPv6 正常时只用 IPv6、不换号；两族都判中国时按地区止损，连续 3 轮
+  换不掉就暂停 12 小时。
+- 俄罗斯、伊朗仍按被标记换号，行为不变。
+- `detect_cn_region = false` 时，判到中国也不算问题。
+
 ## [0.7.2] - 2026-12-21
 
 ### 修复：IPv4 出口被 Google 判错地区、IPv6 正常时不换 IP
