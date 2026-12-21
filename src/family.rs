@@ -476,9 +476,10 @@ fn judge(mode: FamilyMode, strict: bool, policy: FamilyPolicy, check: &ExitCheck
             // 或判到 `flag_countries` 里的国家）时，光看 IPv6 正常就不换 IP，这部分
             // 连接会一直被判错地区，所以这时也要换。地区问题（`ChinaRegion`）换 IP
             // 多半换不掉，仍按原来的规则只看 IPv6。
-            Some(_) if mode == FamilyMode::Auto
-                && !strict
-                && matches!(check.v4, Verdict::Flagged(_)) =>
+            Some(_)
+                if mode == FamilyMode::Auto
+                    && !strict
+                    && matches!(check.v4, Verdict::Flagged(_)) =>
             {
                 check.v4.clone()
             }
