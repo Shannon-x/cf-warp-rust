@@ -120,7 +120,7 @@ const DEFAULT_TUNNEL_RECOVERY_DRAIN_GRACE: Duration = Duration::from_secs(15);
 /// **换出口 IP** 时旧代际的 drain 窗口。
 ///
 /// 旧隧道本身是好的，只是出口 IP 被 Google 判得不对；新旧两条用的是不同的密钥，
-/// 互不干扰。现场实测（两台机器，各 1200 到 1600 条在途连接）三到四成的连接会活过
+/// 互不干扰。现场实测（两台机器，各 1200 到 1600 条在途连接）大约三成的连接会活过
 /// 5 分钟，按 5 分钟强制退休就等于每换一次 IP 切断几百条好好的连接。放长到 30 分钟，
 /// 上面的连接全部结束时代际会自己提前释放，不会白占资源。
 const DEFAULT_TUNNEL_EXIT_ROTATION_DRAIN_GRACE: Duration = Duration::from_secs(30 * 60);
