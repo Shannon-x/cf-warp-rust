@@ -105,9 +105,9 @@ curl -fsSL https://raw.githubusercontent.com/Shannon-x/cf-warp-rust/main/scripts
 Google 会把部分 WARP 出口 IP 判为「异常流量」，访问时弹出人机验证。v0.5.0 起默认开启自动处理：
 
 1. 每 5 分钟经隧道向 Google 首页和搜索页各发一次请求（IPv4、IPv6 出口各一次）。任意一个被 `302` 到 `/sorry/…` 或返回 `429` 即为这一族的出口被标记；连不上、超时等情况不算。v0.5.3 起两族分开下结论，要不要换 IP 只看实际在用的那一族（见下文「IPv4 / IPv6 出口分开判断」）。v0.5.2 起默认加上了首页：Google 对首页和搜索页的拦截是分开判断的，出现过首页要求人机验证而搜索页正常的情况。配置文件里显式写了 `[reputation] urls` 的，需要自己把 `"https://www.google.com/"` 加进去。
-2. 连续 2 次被标记后，注册一个新的 WARP 账户（新账户通常会分到不同的出口 IP）。`data/identities/` 里有预注册账户时优先用它们。
-3. 新账户的隧道先在旁路建好，并经它再探测一次 Google。干净才切换；不干净就注销这个候选账户再换下一个，每轮最多 4 个。
-4. 切换后新连接走新隧道，旧隧道保留 5 分钟让在途连接结束，随后注销旧账户。
+2. 最近 30 分钟内有 2 次被标记（不要求连续，v0.7.4 起），注册一个新的 WARP 账户（新账户通常会分到不同的出口 IP）。`data/identities/` 里有预注册账户时优先用它们。
+3. 新账户的隧道先在旁路建好，并经它连着探测 3 遍 Google（v0.7.4 起，此前只测一遍）。全部干净才切换；不干净就注销这个候选账户再换下一个，每轮最多 4 个。
+4. 切换后新连接走新隧道，旧隧道最多保留 30 分钟（v0.7.4 起，此前 5 分钟）让在途连接自己结束，随后注销旧账户。
 
 日志里会看到类似：
 
@@ -119,7 +119,7 @@ INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到
 
 需要知道的几点：
 
-- **换 IP 有节流**：两轮之间至少 5 分钟，一轮没找到干净 IP 时冷却翻倍（封顶 1 小时），每小时最多 4 轮。一个地区的出口段整体被标记时，换账户也可能换不出干净 IP，此时程序会保持当前隧道并按冷却重试，而不是无休止地注册。
+- **换 IP 有节流**：换成功后至少停留 30 分钟（`min_exit_dwell`）；新出口很快又不行时，下一次停留 1 小时、再下一次 2 小时，封顶 2 小时。一轮没找到干净 IP 时现有连接不受影响，5 分钟后再试，之后翻倍（封顶 1 小时）。全部隧道合计每小时最多 4 轮。一个地区的出口段整体被标记时，换账户也可能换不出干净 IP，此时程序会保持当前隧道并按冷却重试，而不是无休止地注册。
 - **WARP+ 用户**请在 `[warp] license_key` 配置 license，否则换出来的新账户是免费账户。
 - 换 IP 成功后旧账户默认会被注销（`[reputation] delete_replaced_account`）；身份池里的账户和 Teams 账户不会被注销。
 - 检测到的是「这个出口 IP 现在被 Google 标记」，换 IP 后新 IP 之后仍可能被标记，届时会再次自动更换。
@@ -132,8 +132,8 @@ INFO 出口 IP 已更换：新出口通过 Google 检测，新连接已切换到
 Google 自己的 IP 定位库有时会把海外的 WARP 出口 IP 归到中国大陆（俗称「送中」）：搜索被引到 `google.com.hk`，Gemini、YouTube Premium 等按地区开放的服务不可用。这种情况不弹人机验证，上面的检测发现不了，v0.5.1 起一并处理：
 
 - **判定**：用的还是上面那些探测请求，不增加请求量。`www.google.com` 返回 `302`，且跳转目标的主机名是 `google.com.hk` / `google.cn`，或跳转地址里带 `pref=hkredirect`，即判为被当成中国大陆 IP。其他国家和地区的域名跳转不算。
-- **处理**：与人机验证相同。连续 2 次确认后注册新账户，新出口既没被标记、地区也正常才切换。v0.5.3 起只看实际在用的那一族：IPv4 出口被当成中国大陆 IP 而 IPv6 出口正常时不换 IP，新连接改为只走 IPv6（见下一节）。
-- **止损**：换 IP 对这种情况不一定有用。Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都是同一类地址。所以连续 3 轮（`cn_region_give_up_after`）都换不到地区正常的出口后，程序暂停因地区换 IP 12 小时（`cn_region_pause`），期满再试一轮。暂停期间检测照常进行；人机验证触发的换 IP 也照常进行，只是不再要求新出口的地区正常。
+- **处理**：与人机验证相同。最近 30 分钟内有 2 次就注册新账户，新出口既没被标记、地区也正常才切换。v0.5.3 起只看实际在用的那一族：IPv4 出口被当成中国大陆 IP 而 IPv6 出口正常时不换 IP，新连接改为只走 IPv6（见下一节）。
+- **止损**：换 IP 对这种情况不一定有用。Cloudflare 让 WARP 出口 IP 的地理位置跟随本机的真实位置，本机 IP 自己被归到中国大陆时，换多少个账户拿到的都是同一类地址。所以连续 3 轮（`cn_region_give_up_after`）候选全是中国大陆 IP 后（有的是、有的不是时不算，v0.7.4 起），程序暂停因地区换 IP 12 小时（`cn_region_pause`），期满再试一轮。暂停期间检测照常进行；人机验证触发的换 IP 也照常进行，只是不再要求新出口的地区正常。
 - 不需要这项检测：`[reputation] detect_cn_region = false`。
 
 日志里会看到类似：
@@ -174,7 +174,7 @@ v0.5.3 起两族分开判断，用哪一族由 `[egress] family` 决定：
 选定某一族之后：
 
 - **拨号**：有这一族地址的目标只走这一族，不再和另一族竞速。TCP 和 UDP 的域名目标都是如此。
-- **检测**：只看这一族决定要不要换 IP，候选出口也只要这一族正常就算合格。另一族被拦、被当成中国大陆 IP 都不触发换 IP，也不计入上一节的 12 小时暂停。
+- **检测**：只看这一族决定要不要换 IP，候选出口也只要这一族正常就算合格。另一族被拦、被当成中国大陆 IP 都不触发换 IP，也不计入上一节的 12 小时暂停。一个例外：选定只用 IPv6、但最近的请求里有 10% 以上是客户端直接给的 IPv4 地址时，这些连接只能从 IPv4 出口出去，IPv4 出口有问题也会换（v0.7.4 起按实际流量判断；指标 `warp_rust_ipv4_literal_share`）。
 - **只有另一族地址的目标**（比如只用 IPv6 时访问一个只有 IPv4 地址的网站，这样的网站很多）默认仍走另一族，否则它们会全部打不开。`[egress] strict_family = true` 时改为直接拒绝。
 - **域名查询失败不算「只有另一族地址」**（v0.7.0）。只用 IPv6 时，一个域名的 IPv6 地址查询超时了、只查到 IPv4 地址，这个请求会失败（日志 `address resolution failed`），不会改从 IPv4 出口出去；下一个请求会重新查。此前这种情况会悄悄走 IPv4。
 
@@ -628,8 +628,9 @@ cargo build --release
 | `[health]` | `interval` / `timeout` / `targets` / `min_successes` | 多目标 quorum 公网出口探针 |
 | `[health]` | `unhealthy_after` / `reject_when` | v0.7.0：一条隧道连续几轮探测失败才停止给它分新连接（默认 `2`；`1` = 原来的行为）；什么时候拒绝新连接（默认 `"all_unhealthy"` = 所有隧道都不健康时，`"never"` = 从不） |
 | `[health]` | `confirm_delay` / `canary_hosts` | v0.5.0：探针失败后的复核间隔（默认 `3s`）；业务失败率过高时用来对照的知名站点 |
-| `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、连续 2 次被标记才换 IP |
-| `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、冷却 `5m`、每小时最多 4 轮 |
+| `[reputation]` | `enabled` / `check_interval` / `confirm_checks` | v0.5.0：Google 标记检测。默认开启、每 `5m` 探测、最近 `confirm_window`（`30m`）内 2 次被标记才换 IP |
+| `[reputation]` | `candidate_checks` / `min_exit_dwell` | v0.7.4：候选要连续通过几遍检测（默认 3）；换成功后至少停留多久（默认 `30m`，很快又不行时翻倍，封顶 2 小时） |
+| `[reputation]` | `max_candidates_per_rotation` / `rotation_cooldown` / `max_rotations_per_hour` | 换 IP 的节流：每轮候选数 4、没换成时 `5m` 后再试、每小时最多 4 轮 |
 | `[reputation]` | `urls` / `user_agent` / `delete_replaced_account` | 探测 URL（默认 Google 首页和搜索页）、请求 UA、换 IP 后是否注销旧账户 |
 | `[reputation]` | `detect_cn_region` / `cn_region_give_up_after` / `cn_region_pause` | v0.5.1：出口被 Google 当成中国大陆 IP 时也换 IP。默认开启；连续 3 轮换不到地区正常的出口后暂停 `12h` |
 | `[egress]` | `family` / `strict_family` | v0.5.3：新连接走 IPv4 出口还是 IPv6 出口。`"auto"`（默认，按检测结果自动选）/ `"dual"` / `"ipv6"` / `"ipv4"`；`strict_family = true` 时拒绝只有另一族地址的目标（默认 `false`） |

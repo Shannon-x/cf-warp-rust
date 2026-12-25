@@ -29,7 +29,7 @@
 //! | RebuildConfig | 向 API 拉新配置，再原地重连 | 保留 |
 //! | Reregister / RotateIdentity | 新账户 = 新密钥 + 新隧道地址，必须新建隧道 | 15 秒后切断 |
 //! | 周期刷新 | 只更新候选 endpoint 列表 | 不受影响 |
-//! | 换出口 IP | 新账户的隧道先验后切 | 旧隧道保留 5 分钟 |
+//! | 换出口 IP | 新账户的隧道先验后切 | 旧隧道保留 30 分钟 |
 //!
 //! 此前 Reconnect / RebuildConfig / 周期刷新都会新建一个隧道代际：恢复时 15 秒后
 //! 强制切断所有在途连接，并且因为新旧隧道用的是同一把密钥，Cloudflare 把回程
@@ -111,6 +111,13 @@ fn action_for(r: &crate::config::RecoveryConfig, n: u8) -> RecoveryAction {
 const ROTATION_WINDOW: Duration = Duration::from_secs(60 * 60);
 const MAX_ROTATION_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
+/// 新出口撑过这么久才又要换，算是正常寿命；没撑到就说明这个地区的出口普遍不稳，
+/// 下一次要停留得更久。同时也是停留时间翻倍的上限。
+const SETTLED_EXIT_LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// 候选出口两遍检测之间隔多久。
+const CANDIDATE_CHECK_GAP: Duration = Duration::from_secs(5);
+
 /// 多出来的隧道（第 1 条起）启动时建不起来，隔多久再试：从 30 秒起每次翻倍，
 /// 封顶 10 分钟。注册被限流是最常见的原因，重试得太勤只会让限流持续下去。
 const PROVISION_RETRY_MIN: Duration = Duration::from_secs(30);
@@ -123,8 +130,12 @@ pub type RotationRounds = Arc<ParkingMutex<VecDeque<Instant>>>;
 ///
 /// 换 IP 要注册新账户，而新账户分到的 IP 可能同样被标记——整个出口段都被
 /// Google 标记时，不加限制就会无休止地注册账户。这里保证：
-/// - 同一条隧道的两轮之间至少隔 `cooldown`；
-/// - 一轮没找到干净 IP 时冷却按 2 倍递增，封顶 1 小时；
+/// - 换成功之后至少在新出口上停留 `dwell`（默认 30 分钟）。换一次 IP 会让客户的
+///   新连接换一个出口地址，太频繁本身就是故障：现场出现过 2 小时半换 9 次；
+/// - 新出口没撑到 [`SETTLED_EXIT_LIFETIME`] 就又要换时，停留时间翻倍，封顶
+///   [`SETTLED_EXIT_LIFETIME`]；撑过了就恢复；
+/// - 一轮没找到干净 IP 时（现有连接不受影响）按 `cooldown` 等，2 倍递增，封顶
+///   1 小时；
 /// - 任意 1 小时内的轮数不超过上限——这个上限按**几条隧道的总数**算（`rounds`
 ///   是共用的），隧道开得多不会让注册的账号成倍增加。
 #[derive(Debug, Default)]
@@ -132,6 +143,8 @@ pub struct RotationGovernor {
     rounds: RotationRounds,
     not_before: Option<Instant>,
     failed_rounds: u32,
+    /// 上一次换成功的时刻，以及那之后规定的停留时间。
+    last_switch: Option<(Instant, Duration)>,
 }
 
 impl RotationGovernor {
@@ -167,10 +180,24 @@ impl RotationGovernor {
     }
 
     /// 记录一轮的结果，并据此设定这条隧道下一轮最早的开始时间。
-    pub fn record(&mut self, now: Instant, switched: bool, cooldown: Duration) {
+    pub fn record(&mut self, now: Instant, switched: bool, cooldown: Duration, dwell: Duration) {
         let wait = if switched {
             self.failed_rounds = 0;
-            cooldown
+            let dwell = match self.last_switch {
+                Some((at, previous))
+                    if now.saturating_duration_since(at)
+                        < SETTLED_EXIT_LIFETIME.max(previous.saturating_mul(2)) =>
+                {
+                    // 配置的停留时间本来就更长时以配置为准。
+                    previous
+                        .saturating_mul(2)
+                        .min(SETTLED_EXIT_LIFETIME)
+                        .max(dwell)
+                }
+                _ => dwell,
+            };
+            self.last_switch = Some((now, dwell));
+            dwell.max(cooldown)
         } else {
             self.failed_rounds = self.failed_rounds.saturating_add(1);
             let factor = 2u32.saturating_pow(self.failed_rounds.saturating_sub(1).min(8));
@@ -241,12 +268,14 @@ impl RegionGuard {
             }
             return false;
         }
-        // 只有「新账户拿到的出口仍然是中国大陆 IP」才算地区止损的一轮；候选隧道
-        // 建不起来、候选被判为异常流量之类的失败说明不了地区问题。
+        // 只有「新账户拿到的出口全是中国大陆 IP」才算地区止损的一轮；候选隧道
+        // 建不起来、候选被判为异常流量之类的失败说明不了地区问题。候选里有的被当成
+        // 中国大陆、有的不是，说明这个地区的出口池是混着的，再试还有机会，不该暂停
+        // 12 小时。
         //
         // 这一轮是因为什么而换的并不重要：当前出口被人机验证拦着、而新账户拿到
         // 的全是中国大陆 IP 时，同样要靠止损放宽标准，否则人机验证永远换不掉。
-        if round.cn_region_rejects > 0 {
+        if round.cn_region_rejects > 0 && round.flagged_rejects == 0 {
             return self.record_failure(now, give_up_after, pause);
         }
         false
@@ -254,30 +283,41 @@ impl RegionGuard {
 }
 
 /// 一轮换 IP 的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RotationRound {
     /// 是否已切换到新出口。
     switched: bool,
     /// 本轮有多少个候选出口因为被当成中国大陆 IP 而被丢弃。
     cn_region_rejects: u32,
+    /// 本轮有多少个候选出口因为被标记（人机验证，或判到俄罗斯、伊朗）而被丢弃。
+    flagged_rejects: u32,
 }
 
 impl RotationRound {
+    /// 这样的候选出口能不能用。
+    fn acceptable(verdict: &Verdict, tolerate_cn_region: bool) -> bool {
+        match verdict {
+            Verdict::Clean => true,
+            Verdict::ChinaRegion(_) => tolerate_cn_region,
+            Verdict::Flagged(_) | Verdict::Inconclusive(_) => false,
+        }
+    }
+
     /// 一个候选出口能不能用。`verdict` 是切过去之后实际会用的那一族的判定
     /// （[`FamilySelector::assess`]），不是两族合在一起的。
     ///
     /// `tolerate_cn_region`：被当成中国大陆 IP 的候选是否仍然接受（地区止损处于
     /// 暂停期时为 `true`）。因地区被丢弃的候选会被记下来，供止损计数。
     fn consider(&mut self, verdict: &Verdict, tolerate_cn_region: bool) -> bool {
-        match verdict {
-            Verdict::Clean => true,
-            Verdict::ChinaRegion(_) if tolerate_cn_region => true,
-            Verdict::ChinaRegion(_) => {
-                self.cn_region_rejects += 1;
-                false
+        let acceptable = Self::acceptable(verdict, tolerate_cn_region);
+        if !acceptable {
+            match verdict {
+                Verdict::ChinaRegion(_) => self.cn_region_rejects += 1,
+                Verdict::Flagged(_) => self.flagged_rejects += 1,
+                Verdict::Clean | Verdict::Inconclusive(_) => {}
             }
-            Verdict::Flagged(_) | Verdict::Inconclusive(_) => false,
         }
+        acceptable
     }
 }
 
@@ -915,12 +955,12 @@ impl Supervisor {
                 ExitProblem::Flagged => warn!(
                     reason,
                     retry_in_secs = wait.as_secs(),
-                    "出口 IP 仍被 Google 标记，但换 IP 处于冷却中"
+                    "出口 IP 仍被 Google 标记，但刚换过或刚试过，还没到下一次换 IP 的时间"
                 ),
                 ExitProblem::ChinaRegion => warn!(
                     reason,
                     retry_in_secs = wait.as_secs(),
-                    "出口 IP 仍被 Google 当成中国大陆 IP，但换 IP 处于冷却中"
+                    "出口 IP 仍被 Google 当成中国大陆 IP，但刚换过或刚试过，还没到下一次换 IP 的时间"
                 ),
             }
             return;
@@ -936,10 +976,12 @@ impl Supervisor {
         let outcome = self.rotate_exit_ip(tolerate_cn_region).await;
         let switched = matches!(outcome, Ok(round) if round.switched);
         let finished = Instant::now();
-        self.rotation
-            .lock()
-            .await
-            .record(finished, switched, r.rotation_cooldown);
+        self.rotation.lock().await.record(
+            finished,
+            switched,
+            r.rotation_cooldown,
+            r.min_exit_dwell,
+        );
         let round = match outcome {
             Ok(round) => round,
             Err(e) => {
@@ -986,10 +1028,7 @@ impl Supervisor {
     /// 处于暂停期时为 `true`）。
     async fn rotate_exit_ip(&self, tolerate_cn_region: bool) -> Result<RotationRound> {
         let r = &self.cfg.reputation;
-        let mut round = RotationRound {
-            switched: false,
-            cn_region_rejects: 0,
-        };
+        let mut round = RotationRound::default();
         let old_creds = self.creds.lock().await.clone();
         let old_exit = match self.slot.tunnel.probe_dialer() {
             Ok(dialer) => {
@@ -1057,7 +1096,7 @@ impl Supervisor {
                 }
             };
             let dialer = connected.probe_dialer();
-            let exit = reputation::check(&dialer, &self.resolver, r).await;
+            let exit = self.check_candidate(&dialer, tolerate_cn_region).await;
             // 候选和当前出口用同一把尺子：只看切过去之后实际会用的那一族。IPv4
             // 被当成中国大陆 IP 而 IPv6 正常的候选，在只用 IPv6 时就是合格的。
             let assessed = self.slot.families.assess(&exit);
@@ -1092,8 +1131,10 @@ impl Supervisor {
             // 上的第一条连接就走对的那一族，不必等下一轮监测。
             self.slot.families.adopt(&exit);
             // 旧隧道本身是通的（只是 IP 被标记），而且和新隧道用的是不同的密钥，
-            // 两者互不干扰：按正常刷新的窗口 drain，在途连接不会被切断。
-            self.slot.tunnel.replace(connected, ReplaceReason::Refresh);
+            // 两者互不干扰：给足 drain 窗口，让在途连接自己结束。
+            self.slot
+                .tunnel
+                .replace(connected, ReplaceReason::ExitRotation);
             info!(
                 attempt,
                 old_exit = %old_exit,
@@ -1106,6 +1147,26 @@ impl Supervisor {
             return Ok(round);
         }
         Ok(round)
+    }
+
+    /// 把候选出口连着测 `candidate_checks` 遍，合成一个结论（每一族取最差的一次）。
+    /// 有一遍不合格就不再往下测。
+    async fn check_candidate(
+        &self,
+        dialer: &crate::tunnel::ProbeDialer,
+        tolerate_cn_region: bool,
+    ) -> reputation::ExitCheck {
+        let r = &self.cfg.reputation;
+        let mut exit = reputation::check(dialer, &self.resolver, r).await;
+        for _ in 1..r.candidate_checks {
+            let verdict = self.slot.families.assess(&exit).verdict;
+            if !RotationRound::acceptable(&verdict, tolerate_cn_region) {
+                break;
+            }
+            tokio::time::sleep(CANDIDATE_CHECK_GAP).await;
+            exit = exit.worst(reputation::check(dialer, &self.resolver, r).await);
+        }
+        exit
     }
 
     /// 丢弃一个没被采用的候选账户；现场注册的顺手向 Cloudflare 注销掉。
@@ -1139,7 +1200,8 @@ impl Supervisor {
             return;
         }
         // 注销之后旧隧道会立刻失效，所以必须等它上面的连接 drain 完。
-        let delay = self.slot.tunnel.drain_grace(ReplaceReason::Refresh) + Duration::from_secs(10);
+        let delay =
+            self.slot.tunnel.drain_grace(ReplaceReason::ExitRotation) + Duration::from_secs(10);
         let account = self.account.clone();
         tokio::spawn(
             async move {
@@ -1206,7 +1268,7 @@ mod tests {
         let mut governor = RotationGovernor::default();
         let t0 = Instant::now();
         assert_eq!(governor.admit(t0, 4), Ok(()));
-        governor.record(t0, true, COOLDOWN);
+        governor.record(t0, true, COOLDOWN, Duration::ZERO);
 
         // 刚换完：冷却中，返回剩余等待时间。
         assert_eq!(
@@ -1223,7 +1285,7 @@ mod tests {
         let mut now = Instant::now();
         let mut waits = Vec::new();
         for _ in 0..6 {
-            governor.record(now, false, COOLDOWN);
+            governor.record(now, false, COOLDOWN, Duration::ZERO);
             // 用一个很大的每小时上限，只观察退避本身。
             let wait = governor.admit(now, 1_000).unwrap_err();
             waits.push(wait.as_secs());
@@ -1231,9 +1293,9 @@ mod tests {
         }
         assert_eq!(waits, vec![300, 600, 1200, 2400, 3600, 3600]);
 
-        governor.record(now, true, COOLDOWN);
+        governor.record(now, true, COOLDOWN, Duration::ZERO);
         assert_eq!(governor.admit(now, 1_000), Err(COOLDOWN));
-        governor.record(now + COOLDOWN, false, COOLDOWN);
+        governor.record(now + COOLDOWN, false, COOLDOWN, Duration::ZERO);
         assert_eq!(
             governor.admit(now + COOLDOWN, 1_000),
             Err(COOLDOWN),
@@ -1292,10 +1354,12 @@ mod tests {
         let failed = |cn_region_rejects| RotationRound {
             switched: false,
             cn_region_rejects,
+            flagged_rejects: 0,
         };
         let switched = RotationRound {
             switched: true,
             cn_region_rejects: 1,
+            flagged_rejects: 0,
         };
         let observe = |guard: &mut RegionGuard, round, tolerated| {
             guard.observe(round, tolerated, now, 2, PAUSE)
@@ -1355,10 +1419,7 @@ mod tests {
         candidates: &[reputation::ExitCheck],
         tolerate_cn_region: bool,
     ) -> (RotationRound, Option<reputation::ExitCheck>) {
-        let mut round = RotationRound {
-            switched: false,
-            cn_region_rejects: 0,
-        };
+        let mut round = RotationRound::default();
         for candidate in candidates {
             let verdict = families.assess(candidate).verdict;
             if round.consider(&verdict, tolerate_cn_region) {
@@ -1477,9 +1538,9 @@ mod tests {
 
         // 上限 2 轮：两条隧道各换一轮之后，第三条这一小时内不能再换。
         assert_eq!(first.admit(t0, 2), Ok(()));
-        first.record(t0, true, COOLDOWN);
+        first.record(t0, true, COOLDOWN, Duration::ZERO);
         assert_eq!(second.admit(t0, 2), Ok(()), "第一条的冷却不挡第二条");
-        second.record(t0, true, COOLDOWN);
+        second.record(t0, true, COOLDOWN, Duration::ZERO);
         assert_eq!(third.admit(t0, 2), Err(ROTATION_WINDOW));
         // 第一条自己的冷却过了也一样：总数已经到上限。
         assert_eq!(
@@ -1522,12 +1583,136 @@ mod tests {
         for i in 0..3u64 {
             let now = t0 + Duration::from_secs(i * 60);
             assert_eq!(governor.admit(now, 3), Ok(()));
-            governor.record(now, true, short);
+            governor.record(now, true, short, Duration::ZERO);
         }
         // 第 4 轮：冷却早就过了，但 1 小时内已经 3 轮。
         let now = t0 + Duration::from_secs(10 * 60);
         assert_eq!(governor.admit(now, 3), Err(Duration::from_secs(50 * 60)));
         // 最早的一轮滑出窗口后重新放行。
         assert_eq!(governor.admit(t0 + ROTATION_WINDOW, 3), Ok(()));
+    }
+
+    const DWELL: Duration = Duration::from_secs(30 * 60);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// 换成功之后至少停留 `min_exit_dwell`；新出口很快又不行时停留时间翻倍，
+    /// 封顶 2 小时；撑得够久就恢复。
+    #[test]
+    fn a_new_exit_is_kept_for_a_while_and_longer_when_exits_keep_failing() {
+        let mut governor = RotationGovernor::default();
+        let mut now = Instant::now();
+        assert_eq!(governor.admit(now, 1_000), Ok(()), "第一次换不用等");
+        governor.record(now, true, COOLDOWN, DWELL);
+
+        // 每个新出口都是一到时间就又要换。
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            let wait = governor.admit(now, 1_000).unwrap_err();
+            waits.push(wait.as_secs() / 60);
+            now += wait;
+            assert_eq!(governor.admit(now, 1_000), Ok(()));
+            governor.record(now, true, COOLDOWN, DWELL);
+        }
+        assert_eq!(waits, vec![30, 60, 120, 120, 120]);
+
+        // 这个出口撑了 5 小时才要换：恢复到 30 分钟。
+        now += Duration::from_secs(5 * 60 * 60);
+        governor.record(now, true, COOLDOWN, DWELL);
+        assert_eq!(governor.admit(now, 1_000), Err(DWELL));
+    }
+
+    /// 没换成的一轮不影响现有连接，按冷却时间重试，不套用停留时间。
+    #[test]
+    fn a_failed_round_retries_after_the_cooldown_not_the_dwell() {
+        let mut governor = RotationGovernor::default();
+        let now = Instant::now();
+        governor.record(now, false, COOLDOWN, DWELL);
+        assert_eq!(governor.admit(now, 1_000), Err(COOLDOWN));
+    }
+
+    /// 候选里有的被当成中国大陆、有的是别的问题：出口池是混着的，不计入地区止损。
+    #[test]
+    fn a_mixed_pool_does_not_trip_the_region_guard() {
+        const PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
+        let now = Instant::now();
+        let families = families(FamilyMode::Auto);
+        let mut guard = RegionGuard::default();
+        let mixed = vec![
+            exit(china(), china()),
+            exit(captcha(), captcha()),
+            exit(china(), china()),
+        ];
+        for _ in 0..5 {
+            let (round, adopted) = rotation_round(&families, &mixed, false);
+            assert_eq!(adopted, None);
+            assert_eq!((round.cn_region_rejects, round.flagged_rejects), (2, 1));
+            assert!(!guard.observe(round, false, now, 3, PAUSE));
+        }
+        assert_eq!(guard.paused(now), None);
+    }
+
+    /// 一次回放的结果。
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct Replay {
+        switches: usize,
+        /// 第一次申请换 IP 的时刻（从头算的分钟数）。
+        first_request: Option<u64>,
+    }
+
+    /// 2026-12-25 晚上一台线上机器（v0.7.2）的真实记录：19:49 换到的出口
+    /// IPv6 要人机验证、IPv4 在中国和美国之间跳。数字是从 19:49 起的秒数，每次查到
+    /// 问题之后 20 秒的复查都碰巧正常，直到最后一次。
+    const FLAPPING_EXIT: [u64; 12] = [
+        596, 1521, 2144, 2768, 3392, 3714, 5844, 7369, 7691, 8013, 9540, 9561,
+    ];
+
+    /// 用真实记录回放：旧规则 2 小时 39 分才申请换，新规则 25 分钟。
+    #[test]
+    fn a_flapping_exit_is_reported_without_consecutive_sightings() {
+        let t0 = Instant::now();
+        let mut window = reputation::SightingWindow::new(DWELL, 2);
+        let mut replay = Replay::default();
+        for at in FLAPPING_EXIT {
+            if window.sighted(t0 + Duration::from_secs(at)) && replay.first_request.is_none() {
+                replay.first_request = Some(at / 60);
+            }
+        }
+        assert_eq!(replay.first_request, Some(25));
+
+        // 旧规则：要连续两次，也就是两次之间只隔 20 秒左右。
+        let old = FLAPPING_EXIT
+            .windows(2)
+            .find(|pair| pair[1] - pair[0] < 60)
+            .map(|pair| pair[1] / 60);
+        assert_eq!(old, Some(159));
+    }
+
+    /// 最坏的出口池：每个出口都时好时坏，查到问题的概率是一半。一整天里换的次数
+    /// 有上限，两次之间不少于 30 分钟。
+    #[test]
+    fn a_hopeless_pool_does_not_cause_constant_switching() {
+        let t0 = Instant::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let mut governor = RotationGovernor::default();
+        let mut window = reputation::SightingWindow::new(DWELL, 2);
+        let mut switched_at: Vec<Duration> = Vec::new();
+        let (mut at, mut tick) = (Duration::ZERO, 0u32);
+        while at < day {
+            // 5 分钟一查，一次坏一次好交替。
+            tick += 1;
+            if tick % 2 == 1 && window.sighted(t0 + at) && governor.admit(t0 + at, 4).is_ok() {
+                governor.record(t0 + at, true, COOLDOWN, DWELL);
+                window.clear();
+                switched_at.push(at);
+            }
+            at += 5 * MINUTE;
+        }
+        assert!(switched_at.len() <= 14, "{switched_at:?}");
+        assert!(
+            switched_at
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= DWELL),
+            "{switched_at:?}"
+        );
     }
 }

@@ -174,12 +174,17 @@ pub async fn run_relay(
         let activity = activity.clone();
         let parent = parent.clone();
         tokio::spawn(async move {
+            let mut noted = false;
             loop {
                 tokio::select! {
                     biased;
                     _ = parent.cancelled() => break,
                     packet = c2t_rx.recv() => {
                         let Some(packet) = packet else { break };
+                        // 一个 UDP ASSOCIATE 算一个请求，看它的第一个报文。
+                        if !std::mem::replace(&mut noted, true) {
+                            families.note_request(targets_ipv4_literal(&packet));
+                        }
                         match forward_client_to_tunnel(&packet, &pair, &resolver, &families).await {
                             Ok(()) => activity.notify_one(),
                             // strict_family 要求的拒绝：每个报文都会来一次，不值得 warn。
@@ -333,6 +338,11 @@ pub async fn run_relay(
         let _ = c2t_fwd.await;
     }
     Ok(())
+}
+
+/// 这个报文的目标是不是客户端直接给的 IPv4 地址。
+fn targets_ipv4_literal(packet: &[u8]) -> bool {
+    parse_socks5_udp_header(packet).is_ok_and(|parsed| matches!(parsed.target, UdpTarget::V4(_)))
 }
 
 async fn forward_client_to_tunnel(

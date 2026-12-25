@@ -344,6 +344,9 @@ async fn handle(
         }
     };
 
+    slot.families
+        .note_request(matches!(target, TargetAddr::Ip(addr) if addr.is_ipv4()));
+
     // v0.2.1：解析为候选列表（v6 优先，v4 兜底）
     let candidates = match resolve_target(&resolver, &target).await {
         Ok(c) => c,

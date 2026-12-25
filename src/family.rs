@@ -103,6 +103,17 @@ const MEMORY_HOLD: Duration = Duration::from_secs(60);
 /// （Google 连不上时每个探测请求都要等到超时）也只耽误这几秒，之后的连接不再等。
 pub const FIRST_DECISION_WAIT: Duration = Duration::from_secs(5);
 
+/// 统计「客户端直接给 IPv4 地址」的占比时，一格的长度；看的是当前格加上一格。
+const LITERAL_BUCKET: Duration = Duration::from_secs(10 * 60);
+/// 至少有这么多个请求才拿占比下结论。
+const LITERAL_MIN_SAMPLES: u32 = 20;
+/// 占比达到这个数，才算「IPv4 出口虽然没被选中，但确实在承载流量」。
+const LITERAL_IN_USE_SHARE: f64 = 0.10;
+
+/// 最近的请求里，有多少是客户端直接给了 IPv4 地址的，带 `tunnel` 标签（0 到 1；
+/// -1 = 请求太少，不知道）。
+pub const M_IPV4_LITERAL_SHARE: &str = "warp_rust_ipv4_literal_share";
+
 /// 地址族。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -311,6 +322,53 @@ impl DialMemory {
     }
 }
 
+/// 最近的请求里有多少是客户端直接给了 IPv4 地址的。
+///
+/// 选定只用 IPv6 之后，域名目标全部走 IPv6；还会从 IPv4 出口出去的 Google 流量
+/// 只剩「上游先把域名解析成 IPv4 再交过来」的那些。IPv4 出口被标记时要不要为它
+/// 换 IP，就看这部分到底有多少。
+#[derive(Debug, Default)]
+struct LiteralUse {
+    bucket_started: Option<Instant>,
+    /// （总数，其中直接给 IPv4 地址的）：当前这一格和上一格。
+    current: (u32, u32),
+    previous: (u32, u32),
+}
+
+impl LiteralUse {
+    fn roll(&mut self, now: Instant) {
+        let Some(started) = self.bucket_started else {
+            self.bucket_started = Some(now);
+            return;
+        };
+        let age = now.saturating_duration_since(started);
+        if age < LITERAL_BUCKET {
+            return;
+        }
+        self.previous = if age < LITERAL_BUCKET * 2 {
+            self.current
+        } else {
+            (0, 0)
+        };
+        self.current = (0, 0);
+        self.bucket_started = Some(now);
+    }
+
+    fn note(&mut self, ipv4_literal: bool, now: Instant) {
+        self.roll(now);
+        self.current.0 = self.current.0.saturating_add(1);
+        self.current.1 = self.current.1.saturating_add(u32::from(ipv4_literal));
+    }
+
+    /// 占比；请求太少时为 `None`。
+    fn share(&mut self, now: Instant) -> Option<f64> {
+        self.roll(now);
+        let total = self.current.0.saturating_add(self.previous.0);
+        let literal = self.current.1.saturating_add(self.previous.1);
+        (total >= LITERAL_MIN_SAMPLES).then(|| f64::from(literal) / f64::from(total))
+    }
+}
+
 /// 当前生效的选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FamilyPolicy {
@@ -467,22 +525,37 @@ fn pick(check: &ExitCheck, order: [Standing; 3]) -> Verdict {
 }
 
 /// 按「实际在用的那一族」给出口下结论。
-fn judge(mode: FamilyMode, strict: bool, policy: FamilyPolicy, check: &ExitCheck) -> Verdict {
+///
+/// `ipv4_literal_share`：最近的请求里客户端直接给 IPv4 地址的占比（见
+/// [`LiteralUse`]）；请求太少、说不准时为 `None`。
+fn judge(
+    mode: FamilyMode,
+    strict: bool,
+    policy: FamilyPolicy,
+    ipv4_literal_share: Option<f64>,
+    check: &ExitCheck,
+) -> Verdict {
+    // IPv4 出口没被选中时，它的问题还要不要管：看有没有流量真的从那里出去。
+    let ipv4_matters = match &check.v4 {
+        // 说不准时按「有」处理，和以前一样：宁可多换一次，不漏掉被标记的出口。
+        Verdict::Flagged(_) => ipv4_literal_share.is_none_or(|share| share >= LITERAL_IN_USE_SHARE),
+        // 地区问题换 IP 不一定换得掉，要确实看到流量才换。
+        Verdict::ChinaRegion(_) => {
+            ipv4_literal_share.is_some_and(|share| share >= LITERAL_IN_USE_SHARE)
+        }
+        Verdict::Clean | Verdict::Inconclusive(_) => false,
+    };
     match policy {
         FamilyPolicy::Only(Family::V4) => check.v4.clone(),
         FamilyPolicy::Only(Family::V6) => match &check.v6 {
             // `auto` 只挑了 IPv6，但目标给的是 IPv4 地址时（上游代理常先把域名解析成
-            // IPv4 再交过来）连接照样从 IPv4 出口出去。IPv4 出口被 Google 标记（拦截，
-            // 或判到 `flag_countries` 里的国家）时，光看 IPv6 正常就不换 IP，这部分
-            // 连接会一直被判错地区，所以这时也要换。地区问题（`ChinaRegion`）换 IP
-            // 多半换不掉，仍按原来的规则只看 IPv6。
-            Some(_)
-                if mode == FamilyMode::Auto
-                    && !strict
-                    && matches!(check.v4, Verdict::Flagged(_)) =>
-            {
-                check.v4.clone()
-            }
+            // IPv4 再交过来）连接照样从 IPv4 出口出去，光看 IPv6 正常就不换 IP 的话，
+            // 这部分连接会一直被判错地区，所以 IPv4 出口有问题也要换。
+            //
+            // 前提是这样的连接真的有。上游按域名交过来时，Google 流量全在 IPv6 上，
+            // 为一个没人用的 IPv4 出口换 IP 只会白白打断正常的连接：现场一台机器
+            // 4 天半换了 60 次，其中 56 次 IPv6 出口是正常的。
+            Some(_) if mode == FamilyMode::Auto && !strict && ipv4_matters => check.v4.clone(),
             Some(verdict) => verdict.clone(),
             None if strict => Verdict::Inconclusive("隧道没有 IPv6 地址".into()),
             // 隧道没有 IPv6 出口时，流量实际走的是 IPv4。
@@ -527,6 +600,7 @@ pub struct FamilySelector {
     /// 两族都用时先拨哪一族（[`Family::encode`]）。
     first_choice: AtomicU8,
     dials: Mutex<DialMemory>,
+    literal_use: Mutex<LiteralUse>,
     /// 第一次选择是否已经做出（或者根本不需要等、已经等够了）。
     settled: watch::Sender<bool>,
     /// 第一条连接是什么时候开始等第一次选择的。
@@ -565,6 +639,7 @@ impl FamilySelector {
             // 一开始先拨 IPv6，和 v0.6.0 及之前的优先顺序一样。
             first_choice: AtomicU8::new(Family::V6.encode()),
             dials: Mutex::new(DialMemory::default()),
+            literal_use: Mutex::new(LiteralUse::default()),
             settled: watch::Sender::new(!waits_for_detection),
             first_wait: OnceLock::new(),
         };
@@ -654,6 +729,30 @@ impl FamilySelector {
         Ok(())
     }
 
+    /// 记下一个客户端请求：`ipv4_literal` = 目标是客户端直接给的 IPv4 地址（而不是
+    /// 域名）。这样的目标无论选了哪一族都只能走 IPv4 出口。
+    pub fn note_request(&self, ipv4_literal: bool) {
+        self.note_request_at(ipv4_literal, Instant::now());
+    }
+
+    fn note_request_at(&self, ipv4_literal: bool, now: Instant) {
+        self.literal_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note(ipv4_literal, now);
+    }
+
+    /// 最近的请求里客户端直接给 IPv4 地址的占比；请求太少时为 `None`。
+    fn ipv4_literal_share(&self) -> Option<f64> {
+        let share = self
+            .literal_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .share(Instant::now());
+        gauge!(M_IPV4_LITERAL_SHARE, "tunnel" => self.tunnel.clone()).set(share.unwrap_or(-1.0));
+        share
+    }
+
     /// 记下一次「两族之间做了取舍」的拨号的结果，必要时换先拨的那一族。
     pub fn learn(&self, outcome: DialOutcome) {
         self.learn_at(outcome, Instant::now());
@@ -739,7 +838,13 @@ impl FamilySelector {
     /// 记下对**当前出口**的一轮探测，更新选择，返回实际在用那一族的判定。
     pub fn observe(&self, check: &ExitCheck) -> Observation {
         let policy = self.remember(check, false);
-        let verdict = judge(self.mode, self.strict, policy, check);
+        let verdict = judge(
+            self.mode,
+            self.strict,
+            policy,
+            self.ipv4_literal_share(),
+            check,
+        );
         let recheck_soon = self.mode == FamilyMode::Auto
             && policy != FamilyPolicy::Dual
             && matches!(verdict, Verdict::Inconclusive(_));
@@ -767,7 +872,13 @@ impl FamilySelector {
             _ => self.policy(),
         };
         Observation {
-            verdict: judge(self.mode, self.strict, policy, check),
+            verdict: judge(
+                self.mode,
+                self.strict,
+                policy,
+                self.ipv4_literal_share(),
+                check,
+            ),
             policy,
             recheck_soon: false,
         }
@@ -1535,5 +1646,75 @@ mod tests {
         // 两族都用时，问到哪一族就用哪一族。
         let dual = selector(FamilyMode::Dual, false);
         assert!(dual.require_answer(&v4_only, false, true).is_ok());
+    }
+
+    /// 只用 IPv6 时，IPv4 出口的问题要不要管，看有没有流量真的从那里出去。
+    #[test]
+    fn an_idle_ipv4_exit_does_not_ask_for_a_new_ip() {
+        let v4_flagged = check(flagged("IPv4"), clean());
+        let v4_china = check(china("IPv4"), clean());
+
+        // 现场的样子：96% 的请求给的是域名。IPv4 出口怎么样都不换。
+        let by_domain = selector(FamilyMode::Auto, false);
+        for n in 0..100 {
+            by_domain.note_request(n % 25 == 0);
+        }
+        assert_eq!(by_domain.observe(&v4_flagged).verdict, Verdict::Clean);
+        assert_eq!(by_domain.observe(&v4_china).verdict, Verdict::Clean);
+        assert_eq!(by_domain.policy(), FamilyPolicy::Only(Family::V6));
+        // 候选出口用同一把尺子。
+        assert_eq!(by_domain.assess(&v4_flagged).verdict, Verdict::Clean);
+        // IPv6 自己有问题照样要换。
+        let v6_flagged = check(china("IPv4"), flagged("IPv6"));
+        assert!(matches!(
+            by_domain.observe(&v6_flagged).verdict,
+            Verdict::Flagged(_)
+        ));
+
+        // 上游自己解析域名、直接给 IPv4 地址：流量确实在 IPv4 上，两种问题都要换。
+        let by_address = selector(FamilyMode::Auto, false);
+        for n in 0..100 {
+            by_address.note_request(n % 2 == 0);
+        }
+        assert!(matches!(
+            by_address.observe(&v4_flagged).verdict,
+            Verdict::Flagged(_)
+        ));
+        assert!(matches!(
+            by_address.observe(&v4_china).verdict,
+            Verdict::ChinaRegion(_)
+        ));
+
+        // 请求太少，说不准：被标记照旧换，地区问题照旧不换。
+        let idle = selector(FamilyMode::Auto, false);
+        assert!(matches!(
+            idle.observe(&v4_flagged).verdict,
+            Verdict::Flagged(_)
+        ));
+        assert_eq!(idle.observe(&v4_china).verdict, Verdict::Clean);
+    }
+
+    /// 占比只看最近 10 到 20 分钟。
+    #[test]
+    fn literal_share_forgets_old_requests() {
+        let t0 = Instant::now();
+        let mut used = LiteralUse::default();
+        for _ in 0..19 {
+            used.note(true, t0);
+        }
+        assert_eq!(used.share(t0), None, "样本不够");
+        used.note(true, t0);
+        assert_eq!(used.share(t0), Some(1.0));
+
+        // 下一格：上一格还算数。
+        let later = t0 + LITERAL_BUCKET;
+        for _ in 0..20 {
+            used.note(false, later);
+        }
+        assert_eq!(used.share(later), Some(0.5));
+        // 再下一格：最早那一格不算了。
+        assert_eq!(used.share(later + LITERAL_BUCKET), Some(0.0));
+        // 很久没有请求：全忘掉。
+        assert_eq!(used.share(later + LITERAL_BUCKET * 5), None);
     }
 }

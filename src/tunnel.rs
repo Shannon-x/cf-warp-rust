@@ -117,6 +117,13 @@ const DEFAULT_TUNNEL_DRAIN_GRACE: Duration = Duration::from_secs(5 * 60);
 /// 15 秒足够让真正还在传输的连接收尾（它们本来也熬不过一个 12s 的拨号超时），
 /// 又能迅速把名额还给新请求。
 const DEFAULT_TUNNEL_RECOVERY_DRAIN_GRACE: Duration = Duration::from_secs(15);
+/// **换出口 IP** 时旧代际的 drain 窗口。
+///
+/// 旧隧道本身是好的，只是出口 IP 被 Google 判得不对；新旧两条用的是不同的密钥，
+/// 互不干扰。现场实测（两台机器，各 1200 到 1600 条在途连接）三到四成的连接会活过
+/// 5 分钟，按 5 分钟强制退休就等于每换一次 IP 切断几百条好好的连接。放长到 30 分钟，
+/// 上面的连接全部结束时代际会自己提前释放，不会白占资源。
+const DEFAULT_TUNNEL_EXIT_ROTATION_DRAIN_GRACE: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_TUNNEL_MAX_GENERATION_AGE: Duration = Duration::from_secs(26 * 60 * 60);
 /// 无论绝对寿命怎么压缩，被替换的代际都至少保留这么长的 drain 窗口。
 ///
@@ -134,12 +141,15 @@ pub enum ReplaceReason {
     Refresh,
     /// 故障恢复。旧隧道已被判定不健康，继续占着连接名额只会挤掉新请求。
     Recovery,
+    /// 换出口 IP。旧隧道是健康的，让上面的连接尽量自己结束。
+    ExitRotation,
 }
 
 #[derive(Clone, Copy)]
 struct GenerationPolicy {
     drain_grace: Duration,
     recovery_drain_grace: Duration,
+    exit_rotation_drain_grace: Duration,
     max_age: Duration,
 }
 
@@ -148,6 +158,7 @@ impl GenerationPolicy {
         match reason {
             ReplaceReason::Refresh => self.drain_grace,
             ReplaceReason::Recovery => self.recovery_drain_grace,
+            ReplaceReason::ExitRotation => self.exit_rotation_drain_grace,
         }
     }
 }
@@ -157,6 +168,7 @@ impl Default for GenerationPolicy {
         Self {
             drain_grace: DEFAULT_TUNNEL_DRAIN_GRACE,
             recovery_drain_grace: DEFAULT_TUNNEL_RECOVERY_DRAIN_GRACE,
+            exit_rotation_drain_grace: DEFAULT_TUNNEL_EXIT_ROTATION_DRAIN_GRACE,
             max_age: DEFAULT_TUNNEL_MAX_GENERATION_AGE,
         }
     }
@@ -166,13 +178,19 @@ impl Default for GenerationPolicy {
 ///
 /// 语义（注意不是「每个 generation 有 26 小时绝对寿命」——活跃代际不受任何
 /// 定时器约束，只有**被替换后**才开始计时）：
-/// - 起点是 `reason` 对应的 grace：正常刷新 5 分钟，故障恢复 15 秒；
+/// - 起点是 `reason` 对应的 grace：正常刷新 5 分钟，故障恢复 15 秒，换出口 IP
+///   30 分钟；
+/// - 换出口 IP 时不按年龄压缩：用得越久的出口越稳，上面的长连接也越多，压缩只会
+///   让「稳定了一天多才换一次」的机器反而在 30 秒后被切断；
 /// - 代际已经很老时，用 `max_age - age` 压缩这个窗口，使总寿命收敛到
 ///   `created_at + max_age`；
 /// - 但压缩有下限，绝不会退化成立即硬切。下限本身还要再 `min` 一次 grace，
 ///   这样故障恢复的 15 秒不会被 30 秒的下限反过来拉长。
 fn retirement_delay(age: Duration, policy: GenerationPolicy, reason: ReplaceReason) -> Duration {
     let grace = policy.grace_for(reason);
+    if reason == ReplaceReason::ExitRotation {
+        return grace;
+    }
     grace
         .min(policy.max_age.saturating_sub(age))
         .max(MIN_TUNNEL_DRAIN_GRACE.min(grace))
@@ -750,6 +768,12 @@ impl Tunnel {
         })
     }
 
+    /// 当前代际的编号；隧道还没建好时为 `None`。换了账号（也就换了出口 IP）编号
+    /// 就变，原地重连不变。
+    pub fn generation_id(&self) -> Option<u64> {
+        self.live_generation().ok().map(|generation| generation.id)
+    }
+
     /// 旧代际按 `reason` 对应的窗口 drain 多久后会被强制退休。
     pub fn drain_grace(&self, reason: ReplaceReason) -> Duration {
         self.generation_policy.grace_for(reason)
@@ -977,6 +1001,7 @@ mod tests {
         let policy = GenerationPolicy {
             drain_grace: Duration::from_secs(300),
             recovery_drain_grace: DEFAULT_TUNNEL_RECOVERY_DRAIN_GRACE,
+            exit_rotation_drain_grace: DEFAULT_TUNNEL_EXIT_ROTATION_DRAIN_GRACE,
             max_age: Duration::from_secs(26 * 60 * 60),
         };
         // 常态：完整的 drain 窗口。
@@ -1006,6 +1031,7 @@ mod tests {
         let policy = GenerationPolicy {
             drain_grace: Duration::from_secs(300),
             recovery_drain_grace: DEFAULT_TUNNEL_RECOVERY_DRAIN_GRACE,
+            exit_rotation_drain_grace: DEFAULT_TUNNEL_EXIT_ROTATION_DRAIN_GRACE,
             max_age: Duration::from_secs(26 * 60 * 60),
         };
         for age_hours in [26, 27, 48, 240] {
@@ -1103,6 +1129,7 @@ mod tests {
         let policy = GenerationPolicy {
             drain_grace: Duration::from_secs(5),
             recovery_drain_grace: Duration::from_secs(5),
+            exit_rotation_drain_grace: Duration::from_secs(5),
             max_age: Duration::from_secs(60),
         };
         assert_eq!(
@@ -1315,5 +1342,22 @@ mod tests {
         ];
         assert!(firewall_hint(&mixed).is_empty());
         assert!(firewall_hint(&[]).is_empty());
+    }
+
+    /// 换出口 IP 时旧隧道是好的：给 30 分钟，而且不因为它用得久就压缩。
+    #[test]
+    fn exit_rotation_keeps_the_old_generation_long_enough_to_drain() {
+        let policy = GenerationPolicy::default();
+        for age_hours in [0, 25, 26, 240] {
+            assert_eq!(
+                retirement_delay(
+                    Duration::from_secs(age_hours * 60 * 60),
+                    policy,
+                    ReplaceReason::ExitRotation
+                ),
+                Duration::from_secs(30 * 60),
+                "age={age_hours}h"
+            );
+        }
     }
 }

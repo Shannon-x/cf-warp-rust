@@ -77,9 +77,10 @@ use crate::pool::TunnelSlot;
 use crate::supervisor::SupervisorEvent;
 use crate::tunnel::ProbeDialer;
 use metrics::{counter, gauge};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -174,6 +175,78 @@ pub struct ExitCheck {
     pub v4: Verdict,
     /// IPv6 出口；`None` 表示这条隧道没有 IPv6 地址，不存在 IPv6 出口。
     pub v6: Option<Verdict>,
+}
+
+impl ExitCheck {
+    /// 同一个出口的两遍探测合成一个结论，每一族各取较差的那一次。
+    pub fn worst(self, other: Self) -> Self {
+        fn rank(verdict: &Verdict) -> u8 {
+            match verdict {
+                Verdict::Clean => 0,
+                Verdict::Inconclusive(_) => 1,
+                Verdict::Flagged(_) => 2,
+                Verdict::ChinaRegion(_) => 3,
+            }
+        }
+        let pick = |a: Verdict, b: Verdict| if rank(&b) > rank(&a) { b } else { a };
+        Self {
+            v4: pick(self.v4, other.v4),
+            v6: match (self.v6, other.v6) {
+                (Some(a), Some(b)) => Some(pick(a, b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
+/// 当前出口最近一段时间的探测结果，用来判断问题是不是真的。
+///
+/// v0.7.3 及之前要求**连续** `confirm_checks` 次有问题，中间碰巧正常一次就从头数。
+/// 而 Google 对一个 WARP 出口的判断会来回跳：现场一个出口 2 小时里有 10 次
+/// 查到问题，每次 20 秒后复查又碰巧正常，于是一直没换。现在数的是最近
+/// `window` 之内的次数，中间正常几次不清零。
+#[derive(Debug)]
+pub struct SightingWindow {
+    window: Duration,
+    needed: u32,
+    /// 有问题的那几次的时刻。
+    sightings: VecDeque<Instant>,
+}
+
+impl SightingWindow {
+    pub fn new(window: Duration, needed: u32) -> Self {
+        Self {
+            window,
+            needed,
+            sightings: VecDeque::new(),
+        }
+    }
+
+    /// 记下一次发现问题。返回 `true` 表示次数够了，应当申请换 IP。
+    ///
+    /// 够了之后不清零：没换成（冷却中、没有合格的候选）时，下一次再发现问题就
+    /// 直接再申请，不必从头确认。
+    pub fn sighted(&mut self, now: Instant) -> bool {
+        self.sightings.push_back(now);
+        self.count(now) >= self.needed
+    }
+
+    /// 窗口内有问题的次数。
+    pub fn count(&mut self, now: Instant) -> u32 {
+        while self
+            .sightings
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) > self.window)
+        {
+            self.sightings.pop_front();
+        }
+        u32::try_from(self.sightings.len()).unwrap_or(u32::MAX)
+    }
+
+    /// 换了出口：以前的记录说的是旧出口。
+    pub fn clear(&mut self) {
+        self.sightings.clear();
+    }
 }
 
 /// 出口 IP 需要更换的原因。
@@ -851,8 +924,9 @@ fn record(tunnel: &str, verdict: &Verdict) {
     counter!(M_REPUTATION_CHECK, "tunnel" => tunnel.to_owned(), "result" => result).increment(1);
 }
 
-/// 周期性探测 `slot` 这条隧道当前的出口；实际在用的那一族连续 `confirm_checks`
-/// 次有问题（被标记，或被当成中国大陆 IP）后通知它的 supervisor 换 IP。
+/// 周期性探测 `slot` 这条隧道当前的出口；实际在用的那一族在最近 `confirm_window`
+/// 之内有 `confirm_checks` 次有问题（被标记，或被当成中国大陆 IP）后通知它的
+/// supervisor 换 IP，不要求连续（见 [`SightingWindow`]）。
 ///
 /// 每条隧道是不同的账号、不同的出口 IP，所以各探各的：哪一条被拦就只换哪一条。
 ///
@@ -873,6 +947,7 @@ pub async fn monitor_loop(
     info!(
         interval = ?cfg.check_interval,
         confirm_checks = cfg.confirm_checks,
+        confirm_window = ?cfg.confirm_window,
         detect_cn_region = cfg.detect_cn_region,
         family = ?families.mode(),
         urls = ?cfg.urls,
@@ -881,7 +956,10 @@ pub async fn monitor_loop(
     // 第一次探测不等：隧道一通过健康探针就探。
     let mut delay = Duration::ZERO;
     let mut checked_once = false;
-    let mut streak = 0u32;
+    let mut sightings = SightingWindow::new(cfg.confirm_window, cfg.confirm_checks);
+    // 上一轮是不是有问题；探的是哪一个隧道代际。
+    let mut troubled = false;
+    let mut generation = None;
     // 上一次已经上报给 supervisor 的问题。同一个问题持续存在时只在第一次用 warn
     // 报告：之后每一轮「要不要换、为什么没换」由 supervisor 的日志说明。
     let mut reported: Option<ExitProblem> = None;
@@ -910,7 +988,14 @@ pub async fn monitor_loop(
             delay = retry_delay;
             continue;
         };
-        let observed_at = std::time::Instant::now();
+        // 换过出口（换 IP，或者故障恢复时换了账号）：从头数。
+        let current = slot.tunnel.generation_id();
+        if generation != current {
+            generation = current;
+            sightings.clear();
+            reported = None;
+        }
+        let observed_at = Instant::now();
         let exit = check(&dialer, &resolver, &cfg).await;
         checked_once = true;
         let seen = families.observe(&exit);
@@ -923,11 +1008,13 @@ pub async fn monitor_loop(
         record(&tunnel_label, &seen.verdict);
         let (problem, reason) = match seen.verdict {
             Verdict::Clean => {
-                if streak > 0 || reported.is_some() {
-                    info!("exit IP passes the Google check again");
+                if std::mem::take(&mut troubled) {
+                    info!(
+                        recent_problems = sightings.count(observed_at),
+                        confirm_checks = cfg.confirm_checks,
+                        "exit IP passes the Google check again"
+                    );
                 }
-                streak = 0;
-                reported = None;
                 flagged_gauge.set(0.0);
                 cn_region_gauge.set(0.0);
                 continue;
@@ -950,11 +1037,11 @@ pub async fn monitor_loop(
                 cn_region_gauge.set(1.0);
             }
         }
-        streak += 1;
-        if streak < cfg.confirm_checks {
+        troubled = true;
+        if !sightings.sighted(observed_at) {
             info!(
                 reason,
-                streak,
+                recent_problems = sightings.count(observed_at),
                 confirm_checks = cfg.confirm_checks,
                 "{}",
                 problem.sighted()
@@ -968,7 +1055,6 @@ pub async fn monitor_loop(
             warn!(reason, "{}", problem.confirmed());
         }
         reported = Some(problem);
-        streak = 0;
         if tx
             .send(SupervisorEvent::ExitIpFlagged {
                 problem,
@@ -1515,5 +1601,54 @@ mod tests {
         assert_eq!(info.warp.as_deref(), Some("on"));
         assert_eq!(info.to_string(), "104.28.200.10 (colo=LAX, warp=on)");
         assert_eq!(parse_trace("").to_string(), "unknown (colo=?, warp=?)");
+    }
+
+    /// 数的是窗口内的次数，不要求连续；够了之后不清零，直到换了出口。
+    #[test]
+    fn sightings_count_within_the_window_without_being_consecutive() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let t0 = Instant::now();
+        let mut window = SightingWindow::new(minutes(30), 2);
+        assert!(!window.sighted(t0));
+        // 中间正常几次不影响（正常的探测根本不进窗口）。
+        assert!(window.sighted(t0 + minutes(25)));
+        assert!(window.sighted(t0 + minutes(40)), "没换成时下一次直接再申请");
+
+        // 隔得太远的两次不算。
+        assert!(!window.sighted(t0 + minutes(80)));
+        assert_eq!(window.count(t0 + minutes(80)), 1);
+        assert!(!window.sighted(t0 + minutes(120)));
+
+        window.clear();
+        assert_eq!(window.count(t0 + minutes(120)), 0);
+        // `confirm_checks = 1`：一次就换。
+        assert!(SightingWindow::new(minutes(30), 1).sighted(t0));
+    }
+
+    /// 候选测几遍，每一族取最差的一次。
+    #[test]
+    fn repeated_checks_keep_the_worst_verdict_of_each_family() {
+        let china = || Verdict::ChinaRegion("China".into());
+        let captcha = || Verdict::Flagged("sorry".into());
+        let first = ExitCheck {
+            v4: Verdict::Clean,
+            v6: Some(Verdict::Clean),
+        };
+        let second = ExitCheck {
+            v4: china(),
+            v6: Some(Verdict::Clean),
+        };
+        let third = ExitCheck {
+            v4: captcha(),
+            v6: Some(Verdict::Inconclusive("timeout".into())),
+        };
+        assert_eq!(first.clone().worst(second.clone()), second);
+        assert_eq!(
+            first.worst(second).worst(third),
+            ExitCheck {
+                v4: china(),
+                v6: Some(Verdict::Inconclusive("timeout".into())),
+            }
+        );
     }
 }

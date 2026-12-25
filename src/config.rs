@@ -504,9 +504,18 @@ pub struct ReputationConfig {
     /// 发现被拦截后，隔多久复核一次。
     #[serde(with = "humantime_serde", default = "default_reputation_recheck_delay")]
     pub recheck_delay: Duration,
-    /// 连续多少次探测都被拦截才触发换 IP。`1` = 一次就换。
+    /// 最近 `confirm_window` 之内有多少次探测发现问题才触发换 IP。`1` = 一次就换。
+    ///
+    /// 不要求连续：有的出口在「中国」和「美国」之间来回跳，要求连续就总被中间
+    /// 碰巧正常的一次打断，永远换不掉。
     #[serde(default = "default_reputation_confirm_checks")]
     pub confirm_checks: u32,
+    /// 数 `confirm_checks` 时往回看多久。
+    #[serde(
+        with = "humantime_serde",
+        default = "default_reputation_confirm_window"
+    )]
+    pub confirm_window: Duration,
     /// 单次探测（建连 + TLS + HTTP）的超时。
     #[serde(with = "humantime_serde", default = "default_reputation_timeout")]
     pub timeout: Duration,
@@ -522,7 +531,18 @@ pub struct ReputationConfig {
     /// 一轮换 IP 最多尝试多少个候选账户。
     #[serde(default = "default_reputation_max_candidates")]
     pub max_candidates_per_rotation: u32,
-    /// 两轮换 IP 之间的最小间隔。一轮没找到干净 IP 时按 2 倍递增，封顶 1 小时。
+    /// 一个候选出口要连续通过多少遍检测才切过去。只测一遍会把时好时坏的出口
+    /// 当成好的，切过去几分钟后又要换。
+    #[serde(default = "default_reputation_candidate_checks")]
+    pub candidate_checks: u32,
+    /// 换 IP 成功后，至少在新出口上停留多久才允许再换。新出口没撑到 2 小时就又
+    /// 要换时，下一次的停留时间翻倍，封顶 2 小时（见 `supervisor::RotationGovernor`）。
+    #[serde(
+        with = "humantime_serde",
+        default = "default_reputation_min_exit_dwell"
+    )]
+    pub min_exit_dwell: Duration,
+    /// 没换成的一轮之后，隔多久再试。连续没换成时按 2 倍递增，封顶 1 小时。
     #[serde(
         with = "humantime_serde",
         default = "default_reputation_rotation_cooldown"
@@ -580,6 +600,18 @@ fn default_reputation_confirm_checks() -> u32 {
     2
 }
 
+fn default_reputation_confirm_window() -> Duration {
+    Duration::from_secs(30 * 60)
+}
+
+fn default_reputation_candidate_checks() -> u32 {
+    3
+}
+
+fn default_reputation_min_exit_dwell() -> Duration {
+    Duration::from_secs(30 * 60)
+}
+
 fn default_reputation_timeout() -> Duration {
     Duration::from_secs(10)
 }
@@ -628,10 +660,13 @@ impl Default for ReputationConfig {
             check_interval: default_reputation_check_interval(),
             recheck_delay: default_reputation_recheck_delay(),
             confirm_checks: default_reputation_confirm_checks(),
+            confirm_window: default_reputation_confirm_window(),
             timeout: default_reputation_timeout(),
             urls: default_reputation_urls(),
             user_agent: default_reputation_user_agent(),
             max_candidates_per_rotation: default_reputation_max_candidates(),
+            candidate_checks: default_reputation_candidate_checks(),
+            min_exit_dwell: default_reputation_min_exit_dwell(),
             rotation_cooldown: default_reputation_rotation_cooldown(),
             max_rotations_per_hour: default_reputation_max_rotations_per_hour(),
             delete_replaced_account: true,
@@ -1266,6 +1301,19 @@ impl Config {
             }
             if !(1..=10).contains(&r.confirm_checks) {
                 return Err("[reputation] confirm_checks 必须在 1..=10".into());
+            }
+            if r.confirm_window < r.recheck_delay
+                || r.confirm_window > Duration::from_secs(24 * 60 * 60)
+            {
+                return Err(
+                    "[reputation] confirm_window 不能小于 recheck_delay，也不能超过 24h".into(),
+                );
+            }
+            if !(1..=10).contains(&r.candidate_checks) {
+                return Err("[reputation] candidate_checks 必须在 1..=10".into());
+            }
+            if r.min_exit_dwell > Duration::from_secs(24 * 60 * 60) {
+                return Err("[reputation] min_exit_dwell 不能超过 24h".into());
             }
             if !(1..=10).contains(&r.max_candidates_per_rotation) {
                 return Err("[reputation] max_candidates_per_rotation 必须在 1..=10".into());
@@ -1929,6 +1977,10 @@ mod adaptive_concurrency_tests {
         assert!(cfg.validate().is_ok());
         assert!(cfg.reputation.enabled);
         assert_eq!(cfg.reputation.confirm_checks, 2);
+        // v0.7.4 新增的几项：存量配置里没有，直接用默认值。
+        assert_eq!(cfg.reputation.confirm_window, Duration::from_secs(1800));
+        assert_eq!(cfg.reputation.candidate_checks, 3);
+        assert_eq!(cfg.reputation.min_exit_dwell, Duration::from_secs(1800));
         assert!(cfg.reputation.detect_cn_region);
         assert_eq!(cfg.reputation.cn_region_give_up_after, 3);
         assert_eq!(

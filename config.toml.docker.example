@@ -99,14 +99,17 @@ reject_when = "all_unhealthy"
 enabled = true
 check_interval = "5m"              # 正常情况下的探测间隔（不能小于 30s）
 recheck_delay = "20s"              # 发现被标记后多久复核
-confirm_checks = 2                 # 连续几次被标记才换 IP
+confirm_checks = 2                 # 最近 confirm_window 之内几次有问题才换 IP（不要求连续）
+confirm_window = "30m"             # 往回看多久
 timeout = "10s"                    # 单次探测超时
 # 探测 URL（必须 https）；{q} 会被替换成随机的常见搜索词。
 # v0.5.2：默认同时探首页和搜索页——Google 对两者的拦截是分开判断的，
 # 出现过首页要求人机验证而搜索页正常的情况。
 urls = ["https://www.google.com/", "https://www.google.com/search?q={q}&hl=en", "https://policies.google.com/terms?hl=en"]
 max_candidates_per_rotation = 4    # 每轮最多尝试几个候选账户
-rotation_cooldown = "5m"           # 两轮换 IP 的最小间隔；失败时翻倍，封顶 1h
+candidate_checks = 3               # 候选要连续通过几遍检测才切过去
+min_exit_dwell = "30m"             # 换成功后至少停留多久；新出口很快又不行时翻倍，封顶 2h
+rotation_cooldown = "5m"           # 一轮没换成之后隔多久再试；连续没换成时翻倍，封顶 1h
 max_rotations_per_hour = 4         # 每小时最多几轮
 # 换 IP 成功后注销旧账户（旧隧道排空之后执行）。身份池里的账户永不注销。
 # 使用 WARP+ license 时请保持 true：一个 license 最多绑定 5 台设备。
